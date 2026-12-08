@@ -28,6 +28,7 @@ import "lib/QuestionnaireGrid.js" as QuestionnaireGrid
 import "lib/QuestionnairePromptBuilder.js" as QuestionnairePromptBuilder
 import "lib/ClassReport.js" as ClassReport
 import "lib/BulletinTable.js" as BulletinTable
+import "lib/DicteePromptBuilder.js" as DicteePromptBuilder
 import "ui"
 
 // GH Classes: one tab per class, weighted-random draw, group generation
@@ -4564,7 +4565,7 @@ Item {
 
   function _evalEntryHasData(entry) {
     if (!entry) return false
-    return Object.keys(entry.checks || {}).length > 0 || !!entry.appreciation || !!entry.annotationsPositif || !!entry.annotationsNegatif || (entry.comments || []).length > 0
+    return Object.keys(entry.checks || {}).length > 0 || !!entry.appreciation || !!entry.annotationsPositif || !!entry.annotationsNegatif || (entry.comments || []).length > 0 || !!entry.dictee || !!entry.remediation
   }
 
   function _makeEvalEntry(base, groupe, groupeAt) {
@@ -4572,7 +4573,16 @@ Item {
     var checks = {}
     Object.keys(b.checks || {}).forEach(function(k) { checks[k] = b.checks[k] })
     var comments = (b.comments || []).map(function(c) { return { id: c.id, text: c.text, tag: c.tag || "" } })
-    return { checks: checks, appreciation: b.appreciation || "", note: "", annotationsPositif: b.annotationsPositif || "", annotationsNegatif: b.annotationsNegatif || "", groupe: (groupe || []).slice(), groupeAt: groupeAt || "", comments: comments, deletedComments: (b.deletedComments || []).slice(), tiersTemps: !!b.tiersTemps, tiersTempsAt: b.tiersTempsAt || "", absent: !!b.absent, absentAt: b.absentAt || "" }
+    return { checks: checks, appreciation: b.appreciation || "", note: "", annotationsPositif: b.annotationsPositif || "", annotationsNegatif: b.annotationsNegatif || "", groupe: (groupe || []).slice(), groupeAt: groupeAt || "", comments: comments, deletedComments: (b.deletedComments || []).slice(), tiersTemps: !!b.tiersTemps, tiersTempsAt: b.tiersTempsAt || "", absent: !!b.absent, absentAt: b.absentAt || "", dictee: b.dictee || "", remediation: b.remediation || "", proposal: root._copyDicteeProposal(b.proposal), proposalAt: b.proposalAt || "" }
+  }
+
+  function _copyDicteeProposal(p) {
+    if (!p) return null
+    var checks = {}
+    var justifications = {}
+    Object.keys(p.checks || {}).forEach(function(k) { checks[k] = p.checks[k] })
+    Object.keys(p.justifications || {}).forEach(function(k) { justifications[k] = p.justifications[k] })
+    return { checks: checks, justifications: justifications, appreciation: p.appreciation || "", remediation: p.remediation || "" }
   }
 
   function _studentWithEvalEntry(s, gridId, entry) {
@@ -4587,9 +4597,14 @@ Item {
   // the current grid, and the same content onto the partner if paired.
   // Returns the updated students array; the caller commits it.
   function _evalWriteEntry(students, entry) {
+    return root._evalWriteEntryFor(students, root.evaluationStudentId, root.evaluationGridId, entry)
+  }
+
+  // Same, for any student/grid — the dictée's asynchronous results
+  // (transcription, agent) land on the copy they were started for, even
+  // if Gabriel has moved on to another student in the meantime.
+  function _evalWriteEntryFor(students, selfId, gridId, entry) {
     var cls = root.activeClass()
-    var selfId = root.evaluationStudentId
-    var gridId = root.evaluationGridId
     var groupIds = root._evalGroupIdsOf(cls, selfId, gridId)
     var current = root._evalEntryOf(root._findStudent(cls, selfId), gridId) || {}
     return students.map(function(s) {
@@ -4960,6 +4975,13 @@ Item {
     var entry = root._makeEvalEntry(root.evaluationGridEntry())
     if (entry.checks[rowIndex] === colIndex) delete entry.checks[rowIndex]
     else entry.checks[rowIndex] = colIndex
+    // A click on a row the dictée agent made a proposal for settles it:
+    // the teacher has decided, whichever cell he clicked.
+    if (entry.proposal && entry.proposal.checks[rowIndex] !== undefined) {
+      delete entry.proposal.checks[rowIndex]
+      delete entry.proposal.justifications[rowIndex]
+      root._tidyDicteeProposal(entry)
+    }
     root._commitEvalStudents(cls, root._evalWriteEntry(cls.students, entry))
   }
 
@@ -5227,6 +5249,8 @@ Item {
     root.evalSuggestWord = ""
     root.evalSuggestions = []
     evaluationAppreciationField.text = entry ? entry.appreciation : ""
+    evaluationDicteeField.text = entry ? (entry.dictee || "") : ""
+    evaluationRemediationField.text = entry ? (entry.remediation || "") : ""
     root.evalCheckResult = ""
     root.evalCheckError = ""
     root._evalFieldsLoading = false
@@ -5268,6 +5292,8 @@ Item {
       // from before the removal isn't silently dropped on the next save.
       var entry = root._makeEvalEntry(root.evaluationGridEntry())
       entry.appreciation = appreciation
+      entry.dictee = evaluationDicteeField.text
+      entry.remediation = evaluationRemediationField.text
       updatedStudents = root._evalWriteEntry(cls.students, entry)
     }
 
@@ -5275,6 +5301,330 @@ Item {
   }
 
   Timer { id: evalFieldsDebounceTimer; interval: 600; repeat: false; onTriggered: root.persistEvaluationFields() }
+
+  // ---- "Mode dictée" (Gabriel, 2026-12-06) --------------------------------
+  //
+  // Gabriel reads a copy in one go and comments it aloud; GH Classes drives
+  // Voxtype itself (`voxtype record start --file=…`), so the text lands in
+  // this copy's transcript whatever window has the focus. Each take is
+  // APPENDED to the transcript: one long take (mode A) or one take per
+  // remark (mode B) both work, the transcript just grows. Where dictating
+  // isn't possible (X13, shared workroom), he types his remarks in the
+  // same transcript field instead.
+  //
+  // "🧠 Analyser la dictée" then makes ONE headless call
+  // (DicteePromptBuilder.js) that proposes a level per criterion, an
+  // appréciation and exercices de remédiation. Everything is a proposal:
+  // - levels: shown in orange in the grid, on top of whatever he already
+  //   ticked by hand (never overwritten) — "Valider" applies them, a click
+  //   on any cell of the row settles that row;
+  // - texts: written straight into the appréciation / remédiation fields
+  //   only if those are empty; otherwise shown below them, his own text is
+  //   replaced only on "Remplacer".
+  // Stored per student/grid entry (Store.js: dictee, remediation,
+  // proposal, proposalAt), synced and mirrored to groups like the rest.
+
+  readonly property string dicteeTakePath: root.stateDir + "/.ghclasses-dictee-take.txt"
+  property bool voxtypeAvailable: false
+  property string dicteeRecState: "" // "" | recording | transcribing
+  property bool _dicteeSawActive: false
+  property int _dicteeReadAttempts: 0
+  property string _dicteeRecStudentId: ""
+  property string _dicteeRecGridId: ""
+  property string dicteeError: ""
+  property bool dicteeExpanded: false
+
+  Process {
+    id: voxtypeDetectProc
+    running: true
+    command: ["sh", "-c", "command -v voxtype >/dev/null 2>&1"]
+    onExited: function(exitCode) { root.voxtypeAvailable = exitCode === 0 }
+  }
+
+  function startDictee() {
+    if (!root.evaluationStudentId || root.dicteeRecState !== "") return
+    root.dicteeError = ""
+    root._dicteeRecStudentId = root.evaluationStudentId
+    root._dicteeRecGridId = root.evaluationGridId
+    root._dicteeSawActive = false
+    root.dicteeRecState = "recording"
+    root.dicteeExpanded = true
+    dicteeStartProc.command = ["sh", "-c", "rm -f \"$1\" && voxtype record start --no-osd --file=\"$1\"", "sh", root.dicteeTakePath]
+    dicteeStartProc.running = false
+    dicteeStartProc.running = true
+    dicteePollTimer.restart()
+  }
+
+  function stopDictee() {
+    if (root.dicteeRecState !== "recording") return
+    root.dicteeRecState = "transcribing"
+    dicteeControlProc.command = ["voxtype", "record", "stop"]
+    dicteeControlProc.running = false
+    dicteeControlProc.running = true
+  }
+
+  function cancelDictee() {
+    if (root.dicteeRecState === "") return
+    dicteePollTimer.stop()
+    root.dicteeRecState = ""
+    dicteeControlProc.command = ["voxtype", "record", "cancel"]
+    dicteeControlProc.running = false
+    dicteeControlProc.running = true
+  }
+
+  Process {
+    id: dicteeStartProc
+    stderr: StdioCollector { id: dicteeStartErr; waitForEnd: true }
+    onExited: function(exitCode) {
+      if (exitCode === 0) return
+      dicteePollTimer.stop()
+      root.dicteeRecState = ""
+      root.dicteeError = "Voxtype n'a pas pu démarrer l'enregistrement (le service voxtype tourne-t-il ?) " + (dicteeStartErr.text || "").trim().slice(0, 300)
+    }
+  }
+
+  Process { id: dicteeControlProc }
+
+  // Voxtype's own state, polled while a take is in progress: catches the
+  // end of the transcription, and a take stopped by Voxtype itself
+  // (max_duration_secs reached).
+  Timer {
+    id: dicteePollTimer
+    interval: 700
+    repeat: true
+    onTriggered: {
+      if (root.dicteeRecState === "") { stop(); return }
+      if (!dicteeStatusProc.running) dicteeStatusProc.running = true
+    }
+  }
+
+  Process {
+    id: dicteeStatusProc
+    command: ["voxtype", "status"]
+    stdout: StdioCollector { id: dicteeStatusOut; waitForEnd: true }
+    onExited: function(exitCode) {
+      if (root.dicteeRecState === "") return
+      var st = (dicteeStatusOut.text || "").trim()
+      if (st === "recording" || st === "transcribing") {
+        root._dicteeSawActive = true
+        if (st === "transcribing") root.dicteeRecState = "transcribing"
+        return
+      }
+      if (st === "idle" && root._dicteeSawActive) {
+        dicteePollTimer.stop()
+        root._dicteeReadAttempts = 0
+        dicteeReadProc.running = false
+        dicteeReadProc.running = true
+      }
+    }
+  }
+
+  Process {
+    id: dicteeReadProc
+    command: ["sh", "-c", "cat \"$1\" 2>/dev/null", "sh", root.dicteeTakePath]
+    stdout: StdioCollector { id: dicteeReadOut; waitForEnd: true }
+    onExited: function(exitCode) {
+      var text = (dicteeReadOut.text || "").trim()
+      // The file can land a moment after Voxtype reports idle.
+      if (!text && root._dicteeReadAttempts < 4) {
+        root._dicteeReadAttempts++
+        dicteeReadRetryTimer.restart()
+        return
+      }
+      root.dicteeRecState = ""
+      if (!text) { root.dicteeError = "Aucun texte reconnu pour cette prise."; return }
+      root._appendDictee(root._dicteeRecStudentId, root._dicteeRecGridId, text)
+    }
+  }
+
+  Timer {
+    id: dicteeReadRetryTimer
+    interval: 500
+    onTriggered: { dicteeReadProc.running = false; dicteeReadProc.running = true }
+  }
+
+  // Reads/updates/writes one student's entry on one grid, current or not.
+  function _evalUpdateEntryFor(studentId, gridId, mutate) {
+    var cls = root.activeClass()
+    if (!cls || !studentId || !gridId) return
+    var isCurrent = studentId === root.evaluationStudentId && gridId === root.evaluationGridId
+    if (isCurrent) root.flushEvaluationFieldsIfPending()
+    var entry = root._makeEvalEntry(root._evalEntryOf(root._findStudent(cls, studentId), gridId))
+    mutate(entry)
+    root._commitEvalStudents(cls, root._evalWriteEntryFor(cls.students, studentId, gridId, entry))
+    if (isCurrent) root.loadEvaluationFields()
+  }
+
+  function _appendDictee(studentId, gridId, text) {
+    root._evalUpdateEntryFor(studentId, gridId, function(entry) {
+      entry.dictee = entry.dictee ? entry.dictee.replace(/\s+$/, "") + "\n\n" + text : text
+    })
+  }
+
+  function dicteeWordCount() {
+    var t = String(evaluationDicteeField.text || "").trim()
+    return t ? t.split(/\s+/).length : 0
+  }
+
+  // ---- analysis ----
+  property bool dicteeAnalyzing: false
+  property string dicteeAnalyzeError: ""
+  property string dicteeAnalyzeInfo: ""
+  property string _dicteeAnStudentId: ""
+  property string _dicteeAnGridId: ""
+
+  function requestDicteeAnalysis() {
+    if (root.dicteeAnalyzing || !root.evaluationStudentId) return
+    root.flushEvaluationFieldsIfPending()
+    var grid = root.activeEvaluationGrid()
+    var transcript = String(evaluationDicteeField.text || "").trim()
+    root.dicteeAnalyzeError = ""
+    root.dicteeAnalyzeInfo = ""
+    if (!grid) return
+    if (!transcript) {
+      root.dicteeAnalyzeError = "Rien à analyser : dictez (🎙) ou tapez d'abord vos remarques dans la transcription."
+      root.dicteeExpanded = true
+      return
+    }
+    var entry = root.evaluationGridEntry()
+    var prompt = DicteePromptBuilder.buildDicteePrompt({
+      gridName: grid.name,
+      rows: grid.rows,
+      rubricText: CompetencyGrids.buildGridRubricText(grid),
+      checks: (entry && entry.checks) || {},
+      transcript: transcript,
+      intitule: root.evaluationIntitule()
+    })
+    root._dicteeAnStudentId = root.evaluationStudentId
+    root._dicteeAnGridId = root.evaluationGridId
+    root.dicteeAnalyzing = true
+    dicteeAnalyzeProc.command = ClaudeRunner.buildCommand(prompt)
+    dicteeAnalyzeProc.running = false
+    dicteeAnalyzeProc.running = true
+  }
+
+  Process {
+    id: dicteeAnalyzeProc
+    stdout: StdioCollector { id: dicteeAnalyzeOut; waitForEnd: true }
+    stderr: StdioCollector { id: dicteeAnalyzeErr; waitForEnd: true }
+    onExited: function(exitCode) {
+      root.dicteeAnalyzing = false
+      if (exitCode !== 0) {
+        root.dicteeAnalyzeError = (dicteeAnalyzeErr.text || dicteeAnalyzeOut.text || "Échec de l'analyse.").trim().slice(0, 500)
+        return
+      }
+      var grid = CompetencyGrids.findGrid(root._dicteeAnGridId)
+      if (!grid) return
+      var parsed = DicteePromptBuilder.parseDicteeOutput(dicteeAnalyzeOut.text || "", grid.rows)
+      if (!Object.keys(parsed.checks).length && !parsed.appreciation && !parsed.remediation) {
+        root.dicteeAnalyzeError = "Réponse de l'agent illisible : " + (dicteeAnalyzeOut.text || "").trim().slice(0, 300)
+        return
+      }
+      root._applyDicteeResult(root._dicteeAnStudentId, root._dicteeAnGridId, parsed)
+    }
+  }
+
+  function _applyDicteeResult(studentId, gridId, parsed) {
+    var nbChecks = 0
+    root._evalUpdateEntryFor(studentId, gridId, function(entry) {
+      var proposal = { checks: {}, justifications: {}, appreciation: "", remediation: "" }
+      Object.keys(parsed.checks).forEach(function(k) {
+        if (entry.checks[k] === parsed.checks[k]) return
+        proposal.checks[k] = parsed.checks[k]
+        if (parsed.justifications[k]) proposal.justifications[k] = parsed.justifications[k]
+        nbChecks++
+      })
+      ;["appreciation", "remediation"].forEach(function(field) {
+        var text = parsed[field]
+        if (!text) return
+        if (!String(entry[field] || "").trim()) entry[field] = text
+        else if (text !== entry[field]) proposal[field] = text
+      })
+      entry.proposal = proposal
+      root._tidyDicteeProposal(entry)
+    })
+    var studentLabel = studentId === root.evaluationStudentId ? "" : " (" + root._evalGroupLabelOf(root.activeClass(), studentId, gridId) + ")"
+    root.dicteeAnalyzeInfo = "Analyse terminée" + studentLabel + " : " + (nbChecks ? nbChecks + " case(s) proposée(s) en orange." : "aucun désaccord avec la grille.")
+  }
+
+  // Drops an empty proposal and stamps the change for the sync.
+  function _tidyDicteeProposal(entry) {
+    var p = entry.proposal
+    if (p && !Object.keys(p.checks || {}).length && !p.appreciation && !p.remediation) entry.proposal = null
+    entry.proposalAt = new Date().toISOString()
+  }
+
+  function evaluationProposal() {
+    var entry = root.evaluationGridEntry()
+    return (entry && entry.proposal) || null
+  }
+
+  // -1 when no pending proposal for this row.
+  function evaluationProposedCol(rowIndex) {
+    var p = root.evaluationProposal()
+    if (!p || !p.checks) return -1
+    var v = p.checks[rowIndex]
+    return (v === undefined || v === null) ? -1 : v
+  }
+
+  function evaluationProposalRows() {
+    var p = root.evaluationProposal()
+    var grid = root.activeEvaluationGrid()
+    if (!p || !grid) return []
+    var out = []
+    grid.rows.forEach(function(row, idx) {
+      var col = p.checks[idx]
+      if (col === undefined || col === null) return
+      var current = root.evaluationCheckedCol(idx)
+      out.push({
+        index: idx,
+        text: row.text,
+        level: CompetencyGrids.COLUMNS[col],
+        previous: current === -1 ? "" : CompetencyGrids.COLUMNS[current],
+        justification: (p.justifications && p.justifications[idx]) || ""
+      })
+    })
+    return out
+  }
+
+  function acceptDicteeChecks() {
+    root._evalUpdateEntryFor(root.evaluationStudentId, root.evaluationGridId, function(entry) {
+      if (!entry.proposal) return
+      Object.keys(entry.proposal.checks).forEach(function(k) { entry.checks[k] = entry.proposal.checks[k] })
+      entry.proposal.checks = {}
+      entry.proposal.justifications = {}
+      root._tidyDicteeProposal(entry)
+    })
+  }
+
+  function dismissDicteeChecks() {
+    root._evalUpdateEntryFor(root.evaluationStudentId, root.evaluationGridId, function(entry) {
+      if (!entry.proposal) return
+      entry.proposal.checks = {}
+      entry.proposal.justifications = {}
+      root._tidyDicteeProposal(entry)
+    })
+  }
+
+  // field: "appreciation" | "remediation"
+  function acceptDicteeText(field) {
+    root._evalUpdateEntryFor(root.evaluationStudentId, root.evaluationGridId, function(entry) {
+      if (!entry.proposal || !entry.proposal[field]) return
+      entry[field] = entry.proposal[field]
+      entry.proposal[field] = ""
+      root._tidyDicteeProposal(entry)
+    })
+  }
+
+  function dismissDicteeText(field) {
+    root._evalUpdateEntryFor(root.evaluationStudentId, root.evaluationGridId, function(entry) {
+      if (!entry.proposal) return
+      entry.proposal[field] = ""
+      root._tidyDicteeProposal(entry)
+    })
+  }
+
+  readonly property color dicteeProposalColor: "#d98e04"
 
   // ---- "Commentaires" (Gabriel, 2026-10-08) -------------------------------
   //
@@ -5382,6 +5732,9 @@ Item {
   function selectEvaluationStudent(id) {
     root.flushEvaluationFieldsIfPending()
     root.evaluationStudentId = id
+    root.dicteeAnalyzeInfo = ""
+    root.dicteeAnalyzeError = ""
+    root.dicteeError = ""
     root.loadEvaluationFields()
   }
 
@@ -8805,6 +9158,125 @@ Item {
                   font.pixelSize: Style.font.bodySmall
                 }
 
+                // Mode dictée (Gabriel, 2026-12-06) — see the "Mode dictée"
+                // block in the functions above.
+                Column {
+                  visible: root.evaluationStudentId !== "" && root.activeEvaluationGrid() !== null
+                  width: parent.width
+                  spacing: Style.spacing.xxs
+
+                  Text {
+                    text: "Dictée"
+                    color: Qt.darker(root.foreground, 1.4)
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                  }
+
+                  Row {
+                    spacing: Style.spacing.controlGap
+
+                    Button {
+                      visible: root.voxtypeAvailable
+                      text: root.dicteeRecState === "recording" ? "⏹ Arrêter la prise"
+                          : root.dicteeRecState === "transcribing" ? "⏳ Transcription…"
+                          : "🎙 Dicter"
+                      enabled: root.dicteeRecState !== "transcribing" && !root.dicteeAnalyzing
+                      bordered: true
+                      foreground: root.foreground
+                      accent: root.dicteeRecState === "recording" ? Color.urgent : root.accent
+                      tooltipText: "Enregistre vos remarques à voix haute (Voxtype) ; chaque prise s'ajoute à la suite de la transcription de cette copie"
+                      onClicked: root.dicteeRecState === "recording" ? root.stopDictee() : root.startDictee()
+                    }
+                    Button {
+                      visible: root.dicteeRecState !== ""
+                      text: "✗ Annuler la prise"
+                      bordered: true
+                      foreground: root.foreground
+                      accent: Color.urgent
+                      onClicked: root.cancelDictee()
+                    }
+                    Button {
+                      text: root.dicteeAnalyzing ? "Analyse en cours…" : "🧠 Analyser la dictée"
+                      enabled: !root.dicteeAnalyzing && root.dicteeRecState === ""
+                      bordered: true
+                      foreground: root.foreground
+                      accent: root.accent
+                      tooltipText: "L'agent lit la transcription (pas la copie) et propose : niveaux de la grille (en orange, à valider), appréciation et exercices de remédiation"
+                      onClicked: root.requestDicteeAnalysis()
+                    }
+                    Button {
+                      text: root.dicteeExpanded ? "▴ Masquer la transcription" : "📝 Transcription (" + root.dicteeWordCount() + " mots)"
+                      bordered: true
+                      foreground: root.foreground
+                      accent: root.accent
+                      tooltipText: "Afficher/modifier la transcription — vous pouvez aussi y taper vos remarques au lieu de dicter"
+                      onClicked: root.dicteeExpanded = !root.dicteeExpanded
+                    }
+                  }
+
+                  Text {
+                    visible: root.dicteeError !== ""
+                    width: parent.width
+                    text: root.dicteeError
+                    color: Color.urgent
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.bodySmall
+                    wrapMode: Text.WordWrap
+                    textFormat: Text.PlainText
+                  }
+                  Text {
+                    visible: root.dicteeAnalyzeError !== ""
+                    width: parent.width
+                    text: root.dicteeAnalyzeError
+                    color: Color.urgent
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.bodySmall
+                    wrapMode: Text.WordWrap
+                    textFormat: Text.PlainText
+                  }
+                  Text {
+                    visible: root.dicteeAnalyzeInfo !== ""
+                    width: parent.width
+                    text: root.dicteeAnalyzeInfo
+                    color: Qt.darker(root.foreground, 1.3)
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.bodySmall
+                    wrapMode: Text.WordWrap
+                    textFormat: Text.PlainText
+                  }
+
+                    Rectangle {
+                      id: dicteeBox
+                      visible: root.dicteeExpanded
+                      width: parent.width
+                      height: Style.space(140)
+                      radius: Style.cornerRadius
+                      color: Style.normalFillFor(root.foreground, root.accent)
+                      border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.3)
+                      border.width: 1
+                      clip: true
+
+                      ScrollView {
+                        anchors.fill: parent
+                        anchors.margins: Style.space(6)
+                        clip: true
+                        ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+
+                        TextArea {
+                          id: evaluationDicteeField
+                          wrapMode: TextArea.Wrap
+                          color: root.foreground
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.body
+                          background: null
+                          placeholderText: "Remarques sur la copie…"
+                          onTextChanged: root.queueEvaluationFieldsPersist()
+                        }
+                      }
+                    }
+                }
+
                 Column {
                   id: evalTable
                   visible: root.evaluationStudentId !== "" && root.activeEvaluationGrid() !== null
@@ -8894,17 +9366,21 @@ Item {
                             height: Style.space(28)
                             radius: Style.cornerRadius
                             property bool checked: root.evaluationCheckedCol(rowRoot.index) === cell.index
+                            // Dictée agent's pending proposal (orange "?").
+                            property bool proposed: root.evaluationProposedCol(rowRoot.index) === cell.index
                             color: cell.checked
                               ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.18)
-                              : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.04)
-                            border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.3)
-                            border.width: 1
+                              : cell.proposed
+                                ? Qt.rgba(root.dicteeProposalColor.r, root.dicteeProposalColor.g, root.dicteeProposalColor.b, 0.18)
+                                : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.04)
+                            border.color: cell.proposed ? root.dicteeProposalColor : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.3)
+                            border.width: cell.proposed ? 2 : 1
 
                             Text {
                               anchors.centerIn: parent
-                              text: cell.checked ? "X" : ""
+                              text: cell.checked ? (cell.proposed ? "X ?" : "X") : (cell.proposed ? "?" : "")
                               font.bold: true
-                              color: root.accent
+                              color: cell.proposed ? root.dicteeProposalColor : root.accent
                               font.family: root.fontFamily
                               font.pixelSize: Style.font.body
                             }
@@ -8917,6 +9393,56 @@ Item {
                           }
                         }
                       }
+                    }
+                  }
+                }
+
+                Column {
+                  visible: root.evaluationStudentId !== "" && root.evaluationProposalRows().length > 0
+                  width: parent.width
+                  spacing: Style.spacing.xxs
+
+                  Text {
+                    width: parent.width
+                    text: "Niveaux proposés par l'agent (cases orange « ? ») — cliquez une case de la ligne pour trancher, ou validez tout :"
+                    color: root.dicteeProposalColor
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                    wrapMode: Text.WordWrap
+                  }
+
+                  Repeater {
+                    model: root.evaluationProposalRows()
+                    delegate: Text {
+                      required property var modelData
+                      width: parent ? parent.width : 0
+                      text: "• " + modelData.text + " → " + modelData.level
+                        + (modelData.previous ? " (vous : " + modelData.previous + ")" : "")
+                        + (modelData.justification ? " — " + modelData.justification : "")
+                      color: root.foreground
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.bodySmall
+                      wrapMode: Text.WordWrap
+                      textFormat: Text.PlainText
+                    }
+                  }
+
+                  Row {
+                    spacing: Style.spacing.controlGap
+                    Button {
+                      text: "✅ Valider les niveaux proposés"
+                      bordered: true
+                      foreground: root.foreground
+                      accent: root.accent
+                      onClicked: root.acceptDicteeChecks()
+                    }
+                    Button {
+                      text: "✗ Ignorer"
+                      bordered: true
+                      foreground: root.foreground
+                      accent: Color.urgent
+                      onClicked: root.dismissDicteeChecks()
                     }
                   }
                 }
@@ -9045,6 +9571,162 @@ Item {
                           onTriggered: root.applyEvalSuggestion(evalSpellSuggestMenu.targetWord, modelData)
                         }
                       }
+                    }
+                  }
+                }
+
+                Column {
+                  visible: root.evaluationStudentId !== "" && root.evaluationProposal() !== null && root.evaluationProposal().appreciation !== ""
+                  width: parent.width
+                  spacing: Style.spacing.xxs
+
+                  Text {
+                    width: parent.width
+                    text: "Appréciation proposée par l'agent (la vôtre, ci-dessus, n'a pas été touchée) :"
+                    color: root.dicteeProposalColor
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                    wrapMode: Text.WordWrap
+                  }
+
+                  Rectangle {
+                    width: parent.width
+                    height: proposalText_appreciation.implicitHeight + Style.space(12)
+                    radius: Style.cornerRadius
+                    color: Qt.rgba(root.dicteeProposalColor.r, root.dicteeProposalColor.g, root.dicteeProposalColor.b, 0.08)
+                    border.color: root.dicteeProposalColor
+                    border.width: 1
+
+                    Text {
+                      id: proposalText_appreciation
+                      anchors.left: parent.left
+                      anchors.right: parent.right
+                      anchors.top: parent.top
+                      anchors.margins: Style.space(6)
+                      text: root.evaluationProposal() ? root.evaluationProposal().appreciation : ""
+                      color: root.foreground
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.body
+                      wrapMode: Text.WordWrap
+                      textFormat: Text.PlainText
+                    }
+                  }
+
+                  Row {
+                    spacing: Style.spacing.controlGap
+                    Button {
+                      text: "↺ Remplacer le texte actuel"
+                      bordered: true
+                      foreground: root.foreground
+                      accent: root.accent
+                      onClicked: root.acceptDicteeText("appreciation")
+                    }
+                    Button {
+                      text: "✗ Ignorer"
+                      bordered: true
+                      foreground: root.foreground
+                      accent: Color.urgent
+                      onClicked: root.dismissDicteeText("appreciation")
+                    }
+                  }
+                }
+
+                Column {
+                  visible: root.evaluationStudentId !== "" && root.activeEvaluationGrid() !== null
+                  width: parent.width
+                  spacing: Style.spacing.xxs
+
+                  Text {
+                    text: "Exercices de remédiation (non exportés)"
+                    color: Qt.darker(root.foreground, 1.4)
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                  }
+
+                  Rectangle {
+                    width: parent.width
+                    height: Style.space(120)
+                    radius: Style.cornerRadius
+                    color: Style.normalFillFor(root.foreground, root.accent)
+                    border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.3)
+                    border.width: 1
+                    clip: true
+
+                    ScrollView {
+                      anchors.fill: parent
+                      anchors.margins: Style.space(6)
+                      clip: true
+                      ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+
+                      TextArea {
+                        id: evaluationRemediationField
+                        wrapMode: TextArea.Wrap
+                        color: root.foreground
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.body
+                        background: null
+                        placeholderText: "Exercices de remédiation…"
+                        onTextChanged: root.queueEvaluationFieldsPersist()
+                      }
+                    }
+                  }
+                }
+
+                Column {
+                  visible: root.evaluationStudentId !== "" && root.evaluationProposal() !== null && root.evaluationProposal().remediation !== ""
+                  width: parent.width
+                  spacing: Style.spacing.xxs
+
+                  Text {
+                    width: parent.width
+                    text: "Exercices proposés par l'agent (les vôtres, ci-dessus, n'ont pas été touchés) :"
+                    color: root.dicteeProposalColor
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                    wrapMode: Text.WordWrap
+                  }
+
+                  Rectangle {
+                    width: parent.width
+                    height: proposalText_remediation.implicitHeight + Style.space(12)
+                    radius: Style.cornerRadius
+                    color: Qt.rgba(root.dicteeProposalColor.r, root.dicteeProposalColor.g, root.dicteeProposalColor.b, 0.08)
+                    border.color: root.dicteeProposalColor
+                    border.width: 1
+
+                    Text {
+                      id: proposalText_remediation
+                      anchors.left: parent.left
+                      anchors.right: parent.right
+                      anchors.top: parent.top
+                      anchors.margins: Style.space(6)
+                      text: root.evaluationProposal() ? root.evaluationProposal().remediation : ""
+                      color: root.foreground
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.body
+                      wrapMode: Text.WordWrap
+                      textFormat: Text.PlainText
+                    }
+                  }
+
+                  Row {
+                    spacing: Style.spacing.controlGap
+                    Button {
+                      text: "↺ Remplacer le texte actuel"
+                      bordered: true
+                      foreground: root.foreground
+                      accent: root.accent
+                      onClicked: root.acceptDicteeText("remediation")
+                    }
+                    Button {
+                      text: "✗ Ignorer"
+                      bordered: true
+                      foreground: root.foreground
+                      accent: Color.urgent
+                      onClicked: root.dismissDicteeText("remediation")
                     }
                   }
                 }

@@ -13,9 +13,6 @@ import "lib/ClaudeRunner.js" as ClaudeRunner
 import "lib/Files.js" as Files
 import "lib/CorrectionsStore.js" as CorrectionsStore
 import "lib/CopyMatcher.js" as CopyMatcher
-import "lib/CorrectionPromptBuilder.js" as CorrectionPromptBuilder
-import "lib/ExerciseTypes.js" as ExerciseTypes
-import "lib/ConsignesBuilder.js" as ConsignesBuilder
 import "lib/CompetencyGrids.js" as CompetencyGrids
 import "lib/Spellcheck.js" as Spellcheck
 import "lib/CompetencyPromptBuilder.js" as CompetencyPromptBuilder
@@ -257,10 +254,6 @@ Item {
   // Zoom shared by every popover (the panel zoom does not reach them);
   // persisted in settings.json.
   property real popoverZoom: 1.0
-  // agent.md's path — global now, set once here rather than re-pointed at
-  // for every évaluation (Gabriel, 2026-10-03). Local-only, like syncDir:
-  // never synced (it's a filesystem path, meaningless on another machine).
-  property string agentPath: ""
 
   FileView {
     id: settingsFile
@@ -274,35 +267,14 @@ Item {
       root.syncDir = s.syncDir
       root.uiZoom = s.uiZoom
       root.popoverZoom = s.popoverZoom
-      root.agentPath = s.agentPath
-      root.seedDefaultAgentPathIfEmpty()
     }
     onLoadFailed: {
-      root.activeClassId = ""; root.syncDir = ""; root.uiZoom = 1.0; root.popoverZoom = 1.0; root.agentPath = ""
-      root.seedDefaultAgentPathIfEmpty()
+      root.activeClassId = ""; root.syncDir = ""; root.uiZoom = 1.0; root.popoverZoom = 1.0
     }
-  }
-
-  // First run after agent.md became a global setting (Gabriel, 2026-10-03,
-  // "tu peux importer mon agent.md... comme modèle pour moi") — seeds it
-  // from the copy imported into stateDir once, rather than leaving the
-  // field empty until he repoints it by hand. Only ever fires once: it
-  // persists immediately, so agentPath is non-empty on every later load.
-  function seedDefaultAgentPathIfEmpty() {
-    if (root.agentPath !== "") return
-    root.agentPath = root.stateDir + "/agent.md"
-    root.persistSettings()
   }
 
   function persistSettings() {
-    settingsFile.setText(Store.serializeSettings({ activeClassId: root.activeClassId, syncDir: root.syncDir, uiZoom: root.uiZoom, popoverZoom: root.popoverZoom, agentPath: root.agentPath }))
-  }
-
-  function setAgentPath(path) {
-    var clean = root.expandHome(path).slice(0, 1024)
-    if (clean === root.agentPath) return
-    root.agentPath = clean
-    root.persistSettings()
+    settingsFile.setText(Store.serializeSettings({ activeClassId: root.activeClassId, syncDir: root.syncDir, uiZoom: root.uiZoom, popoverZoom: root.popoverZoom }))
   }
 
   function setUiZoom(zoom) {
@@ -1304,35 +1276,6 @@ Item {
     return CorrectionsStore.getEvaluation(root.corrections, root.currentCorrectionsClassId())
   }
 
-  // Gabriel, 2026-10-03: "j'ai oublié de cocher court" — niveauDetail used
-  // to be set once at creation with no way back short of recreating the
-  // whole évaluation. Patches the live évaluation AND regenerates
-  // consigne.md from its own stored fields (ConsignesBuilder.build(), same
-  // call as at creation) — leaving the old text there would silently
-  // contradict the fresh instruction CorrectionPromptBuilder.build() sends
-  // directly for the next copy corrected, exactly the kind of inconsistency
-  // this whole feature set has been trying to avoid. Circuit A (gridId set)
-  // never reads niveauDetail/consigne.md at all — not offered there.
-  function setEvaluationNiveauDetail(niveauDetail) {
-    var classId = root.currentCorrectionsClassId()
-    var ev = CorrectionsStore.getEvaluation(root.corrections, classId)
-    if (!ev || ev.gridId || ev.niveauDetail === niveauDetail) return
-    var updated = {}
-    for (var k in ev) updated[k] = ev[k]
-    updated.niveauDetail = niveauDetail
-    root.corrections = CorrectionsStore.setEvaluation(root.corrections, classId, updated)
-    root.persistCorrections()
-    var consignesText = ConsignesBuilder.build({
-      exerciseType: updated.exerciseType, natureEvaluation: updated.natureEvaluation, typeEvaluation: updated.typeEvaluation,
-      dureeEpreuve: updated.dureeEpreuve, niveauClasse: updated.niveauClasse, bienveillance: updated.bienveillance,
-      priseDeNotes: updated.priseDeNotes, completudeExigee: updated.completudeExigee,
-      surinterpretation: updated.surinterpretation, niveauDetail: updated.niveauDetail,
-      complements: updated.complements, notee: updated.notee, bareme: updated.bareme
-    })
-    correctionConsignesSaveFile.path = updated.consignesPath
-    correctionConsignesSaveFile.setText(consignesText)
-  }
-
   // Model/effort the correction agent runs with, per évaluation and changeable
   // at any time (Gabriel, 2026-10-15). Read from the run's own évaluation
   // (not the currently-displayed one — a run may outlive a class switch).
@@ -1359,13 +1302,6 @@ Item {
   }
 
   // ---- creation form (draft fields, reset on class switch) ----
-  //
-  // consignes.md is no longer a path Gabriel points at or hand-writes: it's
-  // generated from these fields (+ exerciseType's own fixed template, if any
-  // — see ConsignesBuilder.js/ExerciseTypes.js) and written automatically
-  // into correctionDraftFolder at creation time. The old, separate
-  // "Assistant — Consignes" popover (ui/ConsignesWizardPopover.qml) is
-  // retired from this flow — Gabriel, 2026-09-24.
 
   property string correctionDraftTitle: ""
   // Sujet/corrigé are no longer typed in — Gabriel, 2026-10-03: "sujet.pdf"
@@ -1374,12 +1310,8 @@ Item {
   // requestCreateEvaluation() (sujet mandatory, corrigé only if the file
   // actually exists there — see correctionCorrigeCheckProc).
   property string correctionDraftFolder: ""
-  property string correctionDraftExerciseType: ""
-  // Which CompetencyGrids.GRIDS entry this évaluation will use — "" means
-  // the older free-form single-shot pipeline (CorrectionPromptBuilder),
-  // any other value switches this évaluation to the grid-first pipeline
-  // (CompetencyPromptBuilder) for every student in it. See Gabriel,
-  // 2026-09-27 — [[gh-corrections-plugin]].
+  // Which CompetencyGrids.GRIDS entry this évaluation will use (required
+  // unless the questionnaire pipeline is chosen).
   property string correctionDraftGridId: ""
   // { "<rowIndex>": points (0-10) } — distributed via the "⚖️ Répartir les
   // points" popover, only meaningful when correctionDraftGridId is set.
@@ -1411,34 +1343,10 @@ Item {
   property string correctionDraftQuestionnaireError: ""
   property bool correctionDraftQuestionnaireReading: false
 
-  property string correctionDraftNature: "tp_individuel"
-  property string correctionDraftType: "formative"
-  property int correctionDraftDuree: 60
   property string correctionDraftNiveauClasse: "1ere"
   property string correctionDraftGuideMode: "tout"
   property int correctionDraftBienveillance: 5
-  property bool correctionDraftPriseDeNotes: false
-  property bool correctionDraftCompletudeExigee: true
-  property string correctionDraftSurinterpretation: "neutre"
-  property string correctionDraftNiveauDetail: "moyen"
   property string correctionDraftComplements: ""
-  // Which appreciation paragraphs CorrectionPromptBuilder.build() imposes —
-  // see applyStructureDefaultsForType() for the per-exerciseType precoche.
-  // Each has its own list of critères précis instead of a single free-text
-  // consigne (Gabriel, 2026-10-03 — "j'ai envie de faire une liste de
-  // compétences", peu de place dans un champ texte unique): [{ id, text }].
-  property bool correctionDraftStructMethode: false
-  property bool correctionDraftStructContenu: true
-  property bool correctionDraftStructLangue: true
-  property var correctionDraftMethodeCriteres: []
-  property var correctionDraftContenuCriteres: []
-  property var correctionDraftLangueCriteres: []
-  // { "<critère id>": points out of 20 } — only shown/meaningful when
-  // correctionDraftNotee is true; see CorrectionPromptBuilder.build()'s
-  // weightedCriteres and Panel.qml's finalizeCorrectionSuccess().
-  property var correctionDraftCriteriaPoints: ({})
-  property bool correctionDraftNotee: true
-  property string correctionDraftBareme: ""
   property string correctionDraftWritingMode: "manuscrit"
   property var correctionDraftWritingExceptions: []
   property string correctionCreateError: ""
@@ -1449,7 +1357,6 @@ Item {
   function resetCorrectionDraft() {
     root.correctionDraftTitle = ""
     root.correctionDraftFolder = ""
-    root.correctionDraftExerciseType = ""
     root.correctionDraftGridId = ""
     root.correctionDraftWeights = {}
     root.correctionDraftPipeline = ""
@@ -1458,67 +1365,14 @@ Item {
     root.correctionDraftQuestionnaireGrid = null
     root.correctionDraftQuestionnaireError = ""
     root.correctionDraftQuestionnaireReading = false
-    root.correctionDraftNature = "tp_individuel"
-    root.correctionDraftType = "formative"
-    root.correctionDraftDuree = 60
     root.correctionDraftNiveauClasse = "1ere"
     root.correctionDraftGuideMode = "tout"
     root.correctionDraftBienveillance = 5
-    root.correctionDraftPriseDeNotes = false
-    root.correctionDraftCompletudeExigee = true
-    root.correctionDraftSurinterpretation = "neutre"
-    root.correctionDraftNiveauDetail = "moyen"
     root.correctionDraftComplements = ""
-    root.correctionDraftStructMethode = false
-    root.correctionDraftStructContenu = true
-    root.correctionDraftStructLangue = true
-    root.correctionDraftMethodeCriteres = []
-    root.correctionDraftContenuCriteres = []
-    root.correctionDraftLangueCriteres = []
-    root.correctionDraftCriteriaPoints = {}
-    root.correctionDraftNotee = true
-    root.correctionDraftBareme = ""
     root.correctionDraftWritingMode = "manuscrit"
     root.correctionDraftWritingExceptions = []
     root.correctionCreateError = ""
     root.correctionCreating = false
-  }
-
-  // ---- évaluation-creation wizard: critère lists (Méthode/Contenu/Langue) --
-  // Gabriel, 2026-10-03: same add/remove-by-id shape as GH Grilles' own rows,
-  // kept inline here rather than importing that plugin's TableGen/RowsList —
-  // no tags/sections needed, just a flat list of short critère texts per
-  // paragraph.
-
-  function critereListFor(category) {
-    if (category === "methode") return root.correctionDraftMethodeCriteres
-    if (category === "contenu") return root.correctionDraftContenuCriteres
-    return root.correctionDraftLangueCriteres
-  }
-  function setCritereListFor(category, list) {
-    if (category === "methode") root.correctionDraftMethodeCriteres = list
-    else if (category === "contenu") root.correctionDraftContenuCriteres = list
-    else root.correctionDraftLangueCriteres = list
-  }
-  function addCritere(category, text) {
-    var t = String(text || "").trim()
-    if (!t) return
-    root.setCritereListFor(category, root.critereListFor(category).concat([{ id: Store.makeId(), text: t }]))
-  }
-  function removeCritere(category, id) {
-    root.setCritereListFor(category, root.critereListFor(category).filter(function(c) { return c.id !== id }))
-    var points = {}
-    for (var k in root.correctionDraftCriteriaPoints) if (k !== id) points[k] = root.correctionDraftCriteriaPoints[k]
-    root.correctionDraftCriteriaPoints = points
-  }
-  function setCriterionPoints(id, points) {
-    var map = {}
-    for (var k in root.correctionDraftCriteriaPoints) map[k] = root.correctionDraftCriteriaPoints[k]
-    // Whole points only — NumberField (the shared Ui widget behind this
-    // field) is strictly int-typed (value/from/to/stepSize), no half-point
-    // support, see Gabriel's 2026-10-03 crash report.
-    map[id] = Math.round(Math.max(0, Math.min(20, points)))
-    root.correctionDraftCriteriaPoints = map
   }
 
   // ---- évaluation-creation wizard: save/load as a reusable "modèle" -------
@@ -1533,26 +1387,9 @@ Item {
   function requestSaveEvalTemplate() {
     var t = EvalTemplatesStore.sanitizeTemplate({
       name: root.evalTemplateSaveName,
-      exerciseType: root.correctionDraftExerciseType,
       gridId: root.correctionDraftGridId,
-      natureEvaluation: root.correctionDraftNature,
-      typeEvaluation: root.correctionDraftType,
-      dureeEpreuve: root.correctionDraftDuree,
       niveauClasse: root.correctionDraftNiveauClasse,
       bienveillance: root.correctionDraftBienveillance,
-      priseDeNotes: root.correctionDraftPriseDeNotes,
-      completudeExigee: root.correctionDraftCompletudeExigee,
-      surinterpretation: root.correctionDraftSurinterpretation,
-      niveauDetail: root.correctionDraftNiveauDetail,
-      structMethode: root.correctionDraftStructMethode,
-      structContenu: root.correctionDraftStructContenu,
-      structLangue: root.correctionDraftStructLangue,
-      methodeCriteres: root.correctionDraftMethodeCriteres,
-      contenuCriteres: root.correctionDraftContenuCriteres,
-      langueCriteres: root.correctionDraftLangueCriteres,
-      criteriaPoints: root.correctionDraftCriteriaPoints,
-      notee: root.correctionDraftNotee,
-      bareme: root.correctionDraftBareme,
       pipeline: root.correctionDraftPipeline,
       questionnaireConsignes: root.correctionDraftQuestionnaireConsignes,
       questionnaireBareme: root.correctionDraftQuestionnaireBareme
@@ -1567,26 +1404,9 @@ Item {
   function applyEvalTemplate(id) {
     var t = EvalTemplatesStore.findTemplate(root.evalTemplates, id)
     if (!t) return
-    root.correctionDraftExerciseType = t.exerciseType
     root.correctionDraftGridId = t.gridId
-    root.correctionDraftNature = t.natureEvaluation
-    root.correctionDraftType = t.typeEvaluation
-    root.correctionDraftDuree = t.dureeEpreuve
     root.correctionDraftNiveauClasse = t.niveauClasse
     root.correctionDraftBienveillance = t.bienveillance
-    root.correctionDraftPriseDeNotes = t.priseDeNotes
-    root.correctionDraftCompletudeExigee = t.completudeExigee
-    root.correctionDraftSurinterpretation = t.surinterpretation
-    root.correctionDraftNiveauDetail = t.niveauDetail
-    root.correctionDraftStructMethode = t.structMethode
-    root.correctionDraftStructContenu = t.structContenu
-    root.correctionDraftStructLangue = t.structLangue
-    root.correctionDraftMethodeCriteres = t.methodeCriteres
-    root.correctionDraftContenuCriteres = t.contenuCriteres
-    root.correctionDraftLangueCriteres = t.langueCriteres
-    root.correctionDraftCriteriaPoints = t.criteriaPoints
-    root.correctionDraftNotee = t.notee
-    root.correctionDraftBareme = t.bareme
     root.correctionDraftPipeline = t.pipeline === "questionnaire" ? "questionnaire" : ""
     root.correctionDraftQuestionnaireConsignes = t.questionnaireConsignes
     root.correctionDraftQuestionnaireBareme = t.questionnaireBareme
@@ -1595,37 +1415,6 @@ Item {
     // passage-ci.
     root.correctionDraftQuestionnaireGrid = null
     root.correctionDraftQuestionnaireError = ""
-  }
-
-  // Precoche la case "Méthode" seulement pour les types organisés en
-  // axes/sous-parties (voir ExerciseTypes.usesPlanExtraction) — pour les
-  // autres (questionnaire de lecture, contraction...), ce paragraphe n'a
-  // rien d'organique à décrire. Contenu/Langue restent cochées dans tous
-  // les cas : l'agent les remplit bien même sans consigne dédiée. Appelé au
-  // choix du type d'exercice — écrase tout cochage manuel déjà fait, comme
-  // un changement de type recommence le formulaire.
-  function applyStructureDefaultsForType(exerciseType) {
-    root.correctionDraftStructMethode = ExerciseTypes.usesPlanExtraction(exerciseType)
-    root.correctionDraftStructContenu = true
-    root.correctionDraftStructLangue = true
-  }
-
-  // ---- flatten the 3 critère lists (for notation + prompt building) -------
-  // Fixed order (Méthode, puis Contenu, puis Langue), same order the prompt
-  // lists them in — see CorrectionPromptBuilder.build(). weightsSource lets
-  // callers pass either the live draft's points map or a persisted
-  // évaluation's own criteriaPoints.
-  function flattenCriteres(structMethode, methodeCriteres, structContenu, contenuCriteres, structLangue, langueCriteres) {
-    var out = []
-    if (structMethode) (methodeCriteres || []).forEach(function(c) { out.push({ label: "Méthode", id: c.id, text: c.text }) })
-    if (structContenu !== false) (contenuCriteres || []).forEach(function(c) { out.push({ label: "Contenu", id: c.id, text: c.text }) })
-    if (structLangue !== false) (langueCriteres || []).forEach(function(c) { out.push({ label: "Expression écrite", id: c.id, text: c.text }) })
-    return out
-  }
-
-  function weightedCriteresFrom(flat, weightsSource) {
-    var w = weightsSource || {}
-    return flat.filter(function(c) { return Number(w[c.id] || 0) > 0 })
   }
 
   property string _correctionCorrigeCandidate: ""
@@ -1752,19 +1541,12 @@ Item {
     var folder = root.expandHome(root.correctionDraftFolder).replace(/\/+$/, "")
     var isQuestionnaire = root.correctionDraftIsQuestionnaire
     var usesGrid = !isQuestionnaire && root.correctionDraftGridId !== ""
-    // Type d'exercice/surinterprétation/niveau de détail only feed
-    // consigne.md, which the grid-first pipeline never reads (see Gabriel,
-    // 2026-09-27) — not required, and consigne.md isn't generated at all,
-    // when a grid is selected. Idem pour le pipeline questionnaire, qui
-    // n'a ni consigne.md ni agent.md : ses seules consignes sont le texte
-    // libre du wizard (Gabriel, 2026-10-11).
-    if (!usesGrid && !isQuestionnaire && !root.correctionDraftExerciseType) { root.correctionCreateError = "Choisissez un type d'exercice."; return }
+    // Depuis le 2026-12-13 (Gabriel), l'ancien pipeline libre (appréciation
+    // directe, consigne.md + agent.md) est retiré : un devoir rédigé passe
+    // toujours par une grille de compétences.
+    if (!isQuestionnaire && !usesGrid) { root.correctionCreateError = "Choisissez une grille de compétences."; return }
     if (!title) { root.correctionCreateError = "Donnez un titre au devoir."; return }
     if (!folder) { root.correctionCreateError = "Indiquez le dossier du devoir."; return }
-    if (!isQuestionnaire && !root.agentPath) {
-      root.correctionCreateError = "Indiquez le fichier agent.md par défaut via le bouton \"🔄 Synchro\" (en haut du panneau)."
-      return
-    }
     // sujet.pdf/corrigé.pdf doivent être rangés sous ces noms exacts dans le
     // dossier du devoir (Gabriel, 2026-10-03) — plus de champs à remplir à
     // la main. Sujet est obligatoire ; corrigé reste facultatif (ex. une
@@ -1772,53 +1554,19 @@ Item {
     // existence est testée juste après, sans faire échouer la création s'il
     // est absent.
     var sujet = folder + "/sujet.pdf"
-    var agent = root.expandHome(root.agentPath)
-    var consignesText = (usesGrid || isQuestionnaire) ? "" : ConsignesBuilder.build({
-      exerciseType: root.correctionDraftExerciseType,
-      natureEvaluation: root.correctionDraftNature,
-      typeEvaluation: root.correctionDraftType,
-      dureeEpreuve: root.correctionDraftDuree,
-      niveauClasse: root.correctionDraftNiveauClasse,
-      bienveillance: root.correctionDraftBienveillance,
-      priseDeNotes: root.correctionDraftPriseDeNotes,
-      completudeExigee: root.correctionDraftCompletudeExigee,
-      surinterpretation: root.correctionDraftSurinterpretation,
-      niveauDetail: root.correctionDraftNiveauDetail,
-      complements: root.correctionDraftComplements,
-      notee: root.correctionDraftNotee,
-      bareme: root.correctionDraftBareme
-    })
     root._pendingCorrectionDraft = {
       classId: classId, title: title, folder: folder,
-      sujet: sujet, corrige: "", agent: agent,
-      consignesPath: folder + "/consigne.md", consignesText: consignesText,
-      exerciseType: root.correctionDraftExerciseType,
+      sujet: sujet, corrige: "",
       gridId: usesGrid ? root.correctionDraftGridId : "",
       criteriaWeights: root.correctionDraftWeights,
       pipeline: root.correctionDraftPipeline,
       questionnaireGridPath: "", questionnaireColumns: [], questionnaireRows: [],
       questionnaireConsignes: root.correctionDraftQuestionnaireConsignes,
       questionnaireBareme: root.correctionDraftQuestionnaireBareme,
-      natureEvaluation: root.correctionDraftNature,
-      typeEvaluation: root.correctionDraftType,
-      dureeEpreuve: root.correctionDraftDuree,
       niveauClasse: root.correctionDraftNiveauClasse,
       guideMode: root.correctionDraftGuideMode,
       bienveillance: root.correctionDraftBienveillance,
-      priseDeNotes: root.correctionDraftPriseDeNotes,
-      completudeExigee: root.correctionDraftCompletudeExigee,
-      surinterpretation: root.correctionDraftSurinterpretation,
-      niveauDetail: root.correctionDraftNiveauDetail,
       complements: root.correctionDraftComplements,
-      structMethode: root.correctionDraftStructMethode,
-      structContenu: root.correctionDraftStructContenu,
-      structLangue: root.correctionDraftStructLangue,
-      methodeCriteres: root.correctionDraftMethodeCriteres,
-      contenuCriteres: root.correctionDraftContenuCriteres,
-      langueCriteres: root.correctionDraftLangueCriteres,
-      criteriaPoints: root.correctionDraftCriteriaPoints,
-      notee: root.correctionDraftNotee,
-      bareme: root.correctionDraftBareme,
       writingMode: root.correctionDraftWritingMode, writingExceptions: root.correctionDraftWritingExceptions
     }
     root.correctionCreating = true
@@ -1830,8 +1578,8 @@ Item {
     root.startCorrectionValidationChain()
   }
 
-  // Queue de validation commune aux trois pipelines : corrigé.pdf
-  // (facultatif) d'abord, puis dossier/sujet/agent. Extraite de
+  // Queue de validation commune aux deux pipelines : corrigé.pdf
+  // (facultatif) d'abord, puis dossier/sujet. Extraite de
   // requestCreateEvaluation() pour que le pipeline questionnaire puisse
   // s'y brancher APRÈS la lecture de sa grille (Gabriel, 2026-10-11).
   function startCorrectionValidationChain() {
@@ -1844,7 +1592,7 @@ Item {
   }
 
   // corrigé.pdf's existence is checked on its own, outside the mandatory
-  // queue below: unlike dossier/sujet/agent, its ABSENCE isn't an error —
+  // queue below: unlike dossier/sujet, its ABSENCE isn't an error —
   // see requestCreateEvaluation().
   Process {
     id: correctionCorrigeCheckProc
@@ -1853,32 +1601,18 @@ Item {
       if (exitCode === 0) root._pendingCorrectionDraft.corrige = root._correctionCorrigeCandidate
       // Each path is checked with its own plain `test` invocation (argv
       // only, no shell) — chained one at a time rather than combined into a
-      // single script string. consigne.md itself isn't checked here: it
-      // doesn't exist yet (see finishCorrectionCreation() below, which checks
-      // for a pre-existing file at that generated path before writing it).
+      // single script string.
       root._correctionValidateQueue = [
         { flag: "-d", path: root._pendingCorrectionDraft.folder },
         { flag: "-f", path: root._pendingCorrectionDraft.sujet }
       ]
-      // agent.md n'est lu que par l'ancien pipeline libre — exiger son
-      // existence pour un questionnaire ferait échouer la création sur un
-      // fichier que l'agent n'ouvrira jamais.
-      if (root._pendingCorrectionDraft.pipeline !== "questionnaire") {
-        root._correctionValidateQueue = root._correctionValidateQueue.concat([
-          { flag: "-f", path: root._pendingCorrectionDraft.agent }
-        ])
-      }
       root.runNextCorrectionValidation()
     }
   }
 
   function runNextCorrectionValidation() {
     if (root._correctionValidateQueue.length === 0) {
-      // correctionCreating stays true through the consigne.md write below —
-      // finalizeCorrectionCreation()/cancelCorrectionConsignesOverwrite()
-      // clear it, so the "Créer l'évaluation" button can't be double-clicked
-      // during that last async step.
-      root.finishCorrectionCreation()
+      root.finalizeCorrectionCreation()
       return
     }
     var next = root._correctionValidateQueue[0]
@@ -1895,81 +1629,33 @@ Item {
         root.correctionCreating = false
         root._pendingCorrectionDraft = null
         root._correctionValidateQueue = []
-        root.correctionCreateError = "Chemin(s) introuvable(s) — vérifiez le dossier du devoir (doit contenir sujet.pdf), et le fichier agent.md configuré dans les réglages."
+        root.correctionCreateError = "Chemin(s) introuvable(s) — vérifiez le dossier du devoir (doit contenir sujet.pdf)."
         return
       }
       root.runNextCorrectionValidation()
     }
   }
 
-  // ---- final step of évaluation creation: write the generated consigne.md
-  // then persist the évaluation itself ------------------------------------
-  // Same caution as classes.json/corrections.json — see
-  // feedback_never-overwrite-plugin-state-for-testing: consigne.md's path is
-  // computed from the dossier du devoir, which Gabriel could point at a
-  // folder that already has one (ex. re-creating an évaluation after
-  // deleting it) — `test -f` first, confirm only if something's already
-  // there, same pattern as the old consignes wizard's save step.
-
-  property bool correctionConsignesOverwriteConfirmOpen: false
-
-  function finishCorrectionCreation() {
-    var d = root._pendingCorrectionDraft
-    if (!d) return
-    // Grid-first évaluations never write consigne.md at all — skip the
-    // existence check/overwrite dance entirely (Gabriel, 2026-09-27).
-    if (d.gridId || d.pipeline === "questionnaire") { root.finalizeCorrectionCreation(); return }
-    correctionConsignesExistsProc.command = ["test", "-f", d.consignesPath]
-    correctionConsignesExistsProc.running = false
-    correctionConsignesExistsProc.running = true
-  }
-
-  Process {
-    id: correctionConsignesExistsProc
-    onExited: function(exitCode) {
-      if (exitCode === 0) root.correctionConsignesOverwriteConfirmOpen = true
-      else root.finalizeCorrectionCreation()
-    }
-  }
-
-  function cancelCorrectionConsignesOverwrite() {
-    root.correctionConsignesOverwriteConfirmOpen = false
-    root._pendingCorrectionDraft = null
-    root.correctionCreating = false
-    root.correctionCreateError = "Un fichier consigne.md existe déjà dans ce dossier — renommez-le ou déplacez-le avant de créer l'évaluation."
-  }
+  // ---- final step of évaluation creation: persist the évaluation ------
 
   function finalizeCorrectionCreation() {
     var d = root._pendingCorrectionDraft
     root._pendingCorrectionDraft = null
-    root.correctionConsignesOverwriteConfirmOpen = false
     root.correctionCreating = false
     if (!d) return
     var cls = Store.findClass(root.classes, d.classId)
     if (!cls) return
-    if (!d.gridId && d.pipeline !== "questionnaire") {
-      correctionConsignesSaveFile.path = d.consignesPath
-      correctionConsignesSaveFile.setText(d.consignesText)
-    }
     var studentIds = cls.students.map(function(s) { return s.id })
     var evaluation = CorrectionsStore.createEvaluation({
       title: d.title, folderPath: d.folder, sujetPath: d.sujet,
-      corrigePath: d.corrige, consignesPath: d.consignesPath, agentPath: d.agent,
+      corrigePath: d.corrige,
       studentIds: studentIds,
       writingMode: d.writingMode, writingExceptions: d.writingExceptions,
-      exerciseType: d.exerciseType,
       gridId: d.gridId,
       criteriaWeights: d.criteriaWeights,
-      natureEvaluation: d.natureEvaluation, typeEvaluation: d.typeEvaluation,
-      dureeEpreuve: d.dureeEpreuve, niveauClasse: d.niveauClasse, guideMode: d.guideMode,
-      bienveillance: d.bienveillance, priseDeNotes: d.priseDeNotes,
-      completudeExigee: d.completudeExigee,
-      surinterpretation: d.surinterpretation, niveauDetail: d.niveauDetail,
+      niveauClasse: d.niveauClasse, guideMode: d.guideMode,
+      bienveillance: d.bienveillance,
       complements: d.complements,
-      structMethode: d.structMethode, structContenu: d.structContenu, structLangue: d.structLangue,
-      methodeCriteres: d.methodeCriteres, contenuCriteres: d.contenuCriteres, langueCriteres: d.langueCriteres,
-      criteriaPoints: d.criteriaPoints,
-      notee: d.notee, bareme: d.bareme,
       pipeline: d.pipeline,
       questionnaireGridPath: d.questionnaireGridPath,
       questionnaireColumns: d.questionnaireColumns,
@@ -1981,13 +1667,6 @@ Item {
     root.persistCorrections()
     root.resetCorrectionDraft()
     root.refreshCorrectionCopies()
-  }
-
-  FileView {
-    id: correctionConsignesSaveFile
-    watchChanges: false
-    atomicWrites: true
-    printErrors: false
   }
 
   property bool correctionReplaceConfirmOpen: false
@@ -2260,12 +1939,14 @@ Item {
     root._correctionRetryWait = false
     correctionRetryTimer.stop()
     root.correctionQueue = []
+    root.exerciseQueue = []
+    root.exerciseQueueTotal = 0
   }
 
   function processCorrectionQueue() {
     if (root.correctionRunningStudentId !== "") return
     if (root.correctionPaused || root._correctionRetryWait) return
-    if (root.correctionQueue.length === 0) return
+    if (root.correctionQueue.length === 0) { root.processExerciseQueue(); return }
     var next = root.correctionQueue[0]
     root.correctionQueue = root.correctionQueue.slice(1)
     root.startCorrectionRun(next.classId, next.studentId)
@@ -2291,7 +1972,7 @@ Item {
       // original — the original's filename follows "NOM-Prénom-Classe.pdf"
       // (see CopyMatcher.js), which would otherwise be the only thing in
       // this whole run identifying the student to Anthropic's servers (the
-      // prompt itself never names the student — see CorrectionPromptBuilder,
+      // prompt itself never names the student,
       // Gabriel, 2026-09-19). studentId in the run dir path above is an
       // opaque internal id, not the student's name, so it's fine as-is.
       anonymizedCopyPath: runDir + "/copie.pdf"
@@ -2344,74 +2025,15 @@ Item {
       }
       var ctx = root._correctionRunContext
       var ev = ctx ? CorrectionsStore.getEvaluation(root.corrections, ctx.classId) : null
-      // gridId set → this évaluation uses the grid-first pipeline
-      // (CompetencyPromptBuilder) instead of the older single-shot one —
-      // see Gabriel, 2026-09-27, [[gh-corrections-plugin]].
       if (ev && ev.pipeline === "questionnaire") {
         root.startQuestionnairePageRender()
       } else if (ev && ev.gridId) {
         root.startCompetencyGridFill()
       } else {
-        root.startCorrectionClaude()
+        // Ancien pipeline libre retiré le 2026-12-13.
+        root.finalizeCorrectionError("Cette évaluation n'a pas de grille de compétences (ancien système de correction, retiré).")
       }
     }
-  }
-
-  function startCorrectionClaude() {
-    var ctx = root._correctionRunContext
-    if (!ctx) return
-    var ev = CorrectionsStore.getEvaluation(root.corrections, ctx.classId)
-    var cls = Store.findClass(root.classes, ctx.classId)
-    if (!ev || !cls) { root.finalizeCorrectionError("Évaluation introuvable."); return }
-    var student = null
-    for (var i = 0; i < cls.students.length; i++) if (cls.students[i].id === ctx.studentId) student = cls.students[i]
-    var entry = CorrectionsStore.studentEntry(ev, ctx.studentId)
-    if (!student || !entry.copyPath) { root.finalizeCorrectionError("Copie introuvable pour cet élève."); return }
-
-    // Computed from `ev` (the evaluation fetched for ctx.classId above),
-    // not via root.studentWritingMode()/root.activeEvaluation() — this run
-    // may finish after Gabriel has switched to another class, and those
-    // helpers read whatever class is CURRENTLY active, not the one this
-    // run belongs to.
-    var isWritingException = ev.writingExceptions.indexOf(ctx.studentId) !== -1
-    var writingMode = isWritingException
-      ? (ev.writingMode === "manuscrit" ? "tapuscrit" : "manuscrit")
-      : ev.writingMode
-
-    var prompt = CorrectionPromptBuilder.build({
-      sujetPath: ev.sujetPath, corrigePath: ev.corrigePath,
-      consignesPath: ev.consignesPath, agentPath: ev.agentPath,
-      copyPath: ctx.anonymizedCopyPath,
-      writingMode: writingMode,
-      addendum: entry.addendum,
-      appreciationOutputPath: ctx.appreciationPath,
-      logOutputPath: ctx.logPath,
-      notesOutputPath: ctx.notesPath,
-      exerciseType: ev.exerciseType,
-      usesPlanExtraction: ExerciseTypes.usesPlanExtraction(ev.exerciseType),
-      niveauDetail: ev.niveauDetail,
-      niveauClasse: ev.niveauClasse,
-      bienveillance: ev.bienveillance,
-      structMethode: ev.structMethode,
-      structContenu: ev.structContenu,
-      structLangue: ev.structLangue,
-      methodeCriteres: ev.methodeCriteres,
-      contenuCriteres: ev.contenuCriteres,
-      langueCriteres: ev.langueCriteres,
-      notee: ev.notee,
-      weightedCriteres: root.weightedCriteresFrom(
-        root.flattenCriteres(ev.structMethode, ev.methodeCriteres, ev.structContenu, ev.contenuCriteres, ev.structLangue, ev.langueCriteres),
-        ev.criteriaPoints)
-    })
-
-    root._correctionStderr = ""
-    correctionPromptFile.path = ctx.runDir + "/prompt.txt"
-    correctionPromptFile.setText(prompt)
-
-    correctionProc.workingDirectory = ctx.runDir
-    correctionProc.command = ClaudeRunner.buildFileCommand(prompt, root.correctionRunAgentOpts())
-    correctionProc.running = false
-    correctionProc.running = true
   }
 
   FileView {
@@ -2422,138 +2044,33 @@ Item {
     printErrors: false
   }
 
-  Process {
-    id: correctionProc
-    stderr: StdioCollector { id: correctionErrOut; waitForEnd: true; onStreamFinished: root._correctionStderr = text }
-    onExited: function(exitCode) {
-      if (exitCode !== 0) {
-        root.finalizeCorrectionError(root._correctionStderr !== "" ? root._correctionStderr.slice(0, 500)
-          : ("Claude Code s'est arrêté avec le code " + exitCode + "."))
-        return
-      }
-      root.readCorrectionOutputs()
-    }
-  }
-
   property string _correctionAppreciationText: ""
 
-  function readCorrectionOutputs() {
-    var ctx = root._correctionRunContext
-    if (!ctx) return
-    correctionAppreciationReadFile.path = ctx.appreciationPath
-  }
-
-  FileView {
-    id: correctionAppreciationReadFile
-    watchChanges: false
-    printErrors: false
-    onLoaded: {
-      root._correctionAppreciationText = correctionAppreciationReadFile.text()
-      var ctx = root._correctionRunContext
-      if (ctx) correctionLogReadFile.path = ctx.logPath
-    }
-    onLoadFailed: root.finalizeCorrectionError("Claude Code n'a pas produit le fichier d'appréciation attendu.")
-  }
-
   property string _correctionLogText: ""
-
-  FileView {
-    id: correctionLogReadFile
-    watchChanges: false
-    printErrors: false
-    onLoaded: {
-      root._correctionLogText = correctionLogReadFile.text()
-      var ctx = root._correctionRunContext
-      if (ctx) correctionNotesReadFile.path = ctx.notesPath
-    }
-    onLoadFailed: {
-      root._correctionLogText = ""
-      var ctx = root._correctionRunContext
-      if (ctx) correctionNotesReadFile.path = ctx.notesPath
-    }
-  }
-
-  // notes.txt is optional in practice (a missing/unparseable file just
-  // leaves all three grades blank via CorrectionPromptBuilder.parseGrades)
-  // — never fails the whole correction the way a missing appreciation does.
-  FileView {
-    id: correctionNotesReadFile
-    watchChanges: false
-    printErrors: false
-    onLoaded: root.finalizeCorrectionSuccess(root._correctionLogText, correctionNotesReadFile.text())
-    onLoadFailed: root.finalizeCorrectionSuccess(root._correctionLogText, "")
-  }
-
-  function finalizeCorrectionSuccess(logTextRaw, notesTextRaw) {
-    var ctx = root._correctionRunContext
-    if (!ctx) return
-    var ev = CorrectionsStore.getEvaluation(root.corrections, ctx.classId)
-    var appreciation = (root._correctionAppreciationText || "").trim()
-    var logTrim = String(logTextRaw || "").trim()
-    var lisibilite = CorrectionPromptBuilder.parseLisibilite(notesTextRaw)
-    // Weighted critères (Gabriel, 2026-10-03) → a deterministic note from
-    // palier × points (CompetencyGrids.computeWeightedNote(), same function
-    // the grid-first pipeline already uses — never the agent's own
-    // arithmetic for a real grade), carried identically by all three named
-    // grades so the rest of this function/the review UI doesn't need to
-    // change shape. No weighted critère → the older free severe/neutre/
-    // bienveillante proposal, unchanged.
-    var weighted = ev ? root.weightedCriteresFrom(
-      root.flattenCriteres(ev.structMethode, ev.methodeCriteres, ev.structContenu, ev.contenuCriteres, ev.structLangue, ev.langueCriteres),
-      ev.criteriaPoints) : []
-    var grades
-    // Paliers attribués (Gabriel, 2026-10-03: "il faudrait qu'il indique
-    // quel palier il a attribué à chacun des critères") — built from the
-    // SAME parsed `checks` the note was computed from, never a second,
-    // independent self-report by the agent: the log must always match
-    // exactly what the note was actually calculated from.
-    var palierLog = ""
-    if (weighted.length > 0) {
-      var checks = CorrectionPromptBuilder.parseCriteriaPaliers(notesTextRaw, weighted)
-      var weights = {}
-      weighted.forEach(function(c, idx) { weights[idx] = Number((ev.criteriaPoints || {})[c.id] || 0) })
-      var pseudoGrid = { rows: weighted.map(function(c) { return { checkable: true, text: c.text } }) }
-      var computed = CompetencyGrids.computeWeightedNote(pseudoGrid, checks, weights)
-      grades = { severe: computed.severe, neutre: computed.severe, bienveillante: computed.bienveillante }
-      var palierLines = ["## Paliers attribués"]
-      weighted.forEach(function(c, idx) {
-        var level = checks[idx]
-        var label = (level === undefined || level === null) ? "non évalué" : ("Palier " + (level + 1) + "/4")
-        palierLines.push("- [" + c.label + "] " + c.text + " : " + label)
-      })
-      palierLog = palierLines.join("\n")
-    } else {
-      grades = CorrectionPromptBuilder.parseGrades(notesTextRaw)
-    }
-    // An illisible copy always needs review, even if the agent's log
-    // otherwise says RAS — Gabriel should never rely on an appreciation the
-    // agent itself flagged as guesswork. The paliers breakdown is routine
-    // info, not a vigilance signal — it's folded into the displayed log
-    // text below but deliberately left OUT of needsReview, unlike the
-    // "Plan restitué" section which does count (usesPlanExtraction, see
-    // CorrectionPromptBuilder.build()).
-    var vigilanceLog = (logTrim !== "" && logTrim.toUpperCase() !== "RAS") ? logTrim : ""
-    var needsReview = vigilanceLog !== "" || lisibilite === "illisible"
-    var displayedLog = palierLog ? (palierLog + (vigilanceLog ? "\n\n" + vigilanceLog : "")) : vigilanceLog
-    root.setCorrectionStudentPatch(ctx.classId, ctx.studentId, {
-      status: "done", appreciation: appreciation,
-      log: displayedLog, needsReview: needsReview, error: "",
-      reviewed: false, // a fresh (or re-run) correction always starts unreviewed
-      grades: grades, selectedGrade: "", // fresh grades need a fresh validation
-      addendum: "", // one-shot: consumed by the run that just succeeded
-      logItemStates: {}, // a fresh log has different items at each index — old per-item triage no longer applies
-      lisibilite: lisibilite
-    })
-    root._correctionRunContext = null
-    root.correctionRunningStudentId = ""
-    root.processCorrectionQueue()
-  }
 
   function finalizeCorrectionError(message) {
     var ctx = root._correctionRunContext
     var kind = ctx ? root.classifyCorrectionError(message) : ""
     var retried = false
     var paused = false
+    // Régénération seule (exercice / appréciation, pas de runDir) : ne JAMAIS
+    // la remettre en file comme une correction complète (qui réécrirait la
+    // grille). La copie reste « corrigée » ; un exercice de la file de classe
+    // est simplement retenté à la reprise.
+    if (ctx && !ctx.runDir) {
+      if (kind !== "" && root.exerciseQueueTotal > 0 && root.competencyRegenKind === "bullets") {
+        root.exerciseQueue = [ctx.studentId].concat(root.exerciseQueue)
+        if (kind === "overload") { root._correctionRetryWait = true; correctionRetryTimer.restart() }
+        else root.pauseCorrectionBatch("Quota Claude épuisé ou limite atteinte. « Reprendre » relancera les exercices restants.")
+      }
+      root.setCorrectionStudentPatch(ctx.classId, ctx.studentId, { status: "done", error: String(message || "").slice(0, 500) })
+      root._correctionRunContext = null
+      root._competencyGrid = null
+      root._competencyAppreciationOnly = false
+      root.correctionRunningStudentId = ""
+      root.processCorrectionQueue()
+      return
+    }
     if (ctx && kind !== "") {
       var tries = root._correctionRetries[ctx.studentId] || 0
       var again = { classId: ctx.classId, studentId: ctx.studentId }
@@ -2615,10 +2132,51 @@ Item {
   // correction Gabriel stopped on purpose must not silently cascade into
   // the next one, which is exactly what bit him here (killing one process
   // by hand just let the next queued copy start automatically).
+  // ---- exercices de correction pour toute la classe (Gabriel, 2026-12-13)
+  // Pour les copies corrigées sans exercice (ex. corrigées avant que les
+  // exercices soient étendus à toutes les grilles) : une génération par
+  // copie, l'une après l'autre, APRÈS les éventuelles corrections en file.
+  // Sans relire la copie : uniquement à partir de la grille remplie.
+  property var exerciseQueue: [] // [studentId, ...]
+  property int exerciseQueueTotal: 0
+
+  function exerciseMissingStudentIds() {
+    var ev = root.activeEvaluation()
+    if (!ev || !ev.gridId || ev.pipeline === "questionnaire") return []
+    var out = []
+    for (var sid in ev.students) {
+      var e = ev.students[sid]
+      if (!e.excluded && e.status === "done" && (e.commentBullets || []).length === 0) out.push(sid)
+    }
+    return out
+  }
+
+  function startExerciseQueue() {
+    var ids = root.exerciseMissingStudentIds()
+    if (ids.length === 0) return
+    root.exerciseQueue = ids
+    root.exerciseQueueTotal = ids.length
+    root.processCorrectionQueue()
+  }
+
+  function cancelExerciseQueue() {
+    root.exerciseQueue = []
+    root.exerciseQueueTotal = 0
+  }
+
+  function processExerciseQueue() {
+    if (root.exerciseQueue.length === 0) { root.exerciseQueueTotal = 0; return }
+    var sid = root.exerciseQueue[0]
+    root.exerciseQueue = root.exerciseQueue.slice(1)
+    root.requestRegenerateCommentBullets(sid, 0)
+    // Copie sautée (évaluation changée entre-temps…) : passer à la suivante.
+    if (root.correctionRunningStudentId === "") Qt.callLater(root.processExerciseQueue)
+  }
+
   function cancelCorrectionRun() {
+    root.cancelExerciseQueue()
     correctionMkdirProc.running = false
     correctionAnonymizeCopyProc.running = false
-    correctionProc.running = false
     competencyFillProc.running = false
     questionnaireFillProc.running = false
     questionnairePdfInfoProc.running = false
@@ -3692,6 +3250,7 @@ Item {
     root._competencyConclusion = ""
     root._competencyDoubts = ({})
     root._competencyPlan = ""
+    root._competencyLisibilitePct = -1
     root._competencyMaxBullets = CommentGuidePromptBuilder.DEFAULT_MAX_BULLETS
     var studentEntry = CorrectionsStore.studentEntry(ev, ctx.studentId)
     var prompt = CompetencyPromptBuilder.buildFillGridPrompt({
@@ -3700,6 +3259,9 @@ Item {
       writingMode: writingMode,
       sujetPath: ev.sujetPath, corrigePath: ev.corrigePath,
       niveauClasse: ev.niveauClasse, guideMode: ev.guideMode, bienveillance: ev.bienveillance, complements: ev.complements,
+      // Retours de l'enseignant (bouton « Relancer la lecture » du Log),
+      // usage unique : effacé par finalizeCompetencyFullRun().
+      teacherFeedback: studentEntry.addendum,
       gridRubricText: CompetencyGrids.buildGridRubricText(grid),
       // Hybrid grid: the agent only sees (and is told about) its own rows.
       rows: grid.hybrid ? grid.rows.filter(function(r) { return r.owner !== "teacher" }) : grid.rows
@@ -3725,6 +3287,7 @@ Item {
       root._competencyConclusion = parsed.conclusion || ""
       root._competencyDoubts = parsed.doubts || {}
       root._competencyPlan = parsed.plan || ""
+      root._competencyLisibilitePct = parsed.lisibilitePct
       root.startCompetencyAppreciation()
     }
   }
@@ -3737,6 +3300,7 @@ Item {
   property string _competencyConclusion: ""
   property var _competencyDoubts: ({})
   property string _competencyPlan: "" // hybrid grids: the student's plan as extracted by the agent
+  property int _competencyLisibilitePct: -1 // manuscrit: "LISIBILITE: NN%" of the fill run, -1 if absent
   property int _competencyMaxBullets: 0
 
   // Since 2026-10-27 (Gabriel) no appréciation is ever generated by the
@@ -3746,7 +3310,7 @@ Item {
   function startCompetencyAppreciation() {
     var grid = root._competencyGrid
     if (!grid) { root.finalizeCorrectionError("Grille perdue en cours de correction."); return }
-    root._competencyBullets = grid.bullets ? [] : null
+    root._competencyBullets = [] // toute grille : une recorrection repart d'un exercice vide
     root.finalizeCompetencyFullRun()
   }
 
@@ -3755,7 +3319,7 @@ Item {
     var prompt = CommentGuidePromptBuilder.buildBulletsPrompt({
       gridName: grid.name, rows: grid.rows,
       checks: root._competencyChecks, justifications: root._competencyJustifications,
-      maxBullets: root._competencyMaxBullets, categories: grid.categories,
+      maxBullets: root._competencyMaxBullets, categories: root.exerciseCategoriesFor(grid),
       conclusionLine: root._competencyConclusion, addendum: root._competencyAddendum
     })
     competencyBulletsProc.command = ClaudeRunner.buildCommand(prompt, root.correctionRunAgentOpts())
@@ -3772,7 +3336,7 @@ Item {
         root.finalizeCorrectionError((competencyBulletsErr.text || "Échec de la génération des commentaires.").slice(0, 500))
         return
       }
-      var parsed = CommentGuidePromptBuilder.parseBullets(competencyBulletsOut.text || "", root._competencyMaxBullets, root._competencyGrid.categories)
+      var parsed = CommentGuidePromptBuilder.parseBullets(competencyBulletsOut.text || "", root._competencyMaxBullets, root.exerciseCategoriesFor(root._competencyGrid))
       root._competencyBullets = parsed.bullets
       // Commentaire guidé: the appréciation is now the summary of the
       // per-critère comments (Gabriel, 2026-10-19), written by its own
@@ -3811,7 +3375,9 @@ Item {
       needsReview: needsReview,
       error: "",
       reviewed: false,
-      logItemStates: {}
+      logItemStates: {},
+      lisibilitePct: root._competencyLisibilitePct,
+      addendum: "" // retours de l'enseignant : usage unique, consommés par ce passage
     })
     root._correctionRunContext = null
     root._competencyGrid = null
@@ -3984,7 +3550,7 @@ Item {
     var ev = root.activeEvaluation()
     if (!classId || !ev || !ev.gridId || !studentId) return
     var grid = CompetencyGrids.findGrid(ev.gridId)
-    if (!grid || !grid.bullets) return
+    if (!grid) return
     var entry = CorrectionsStore.studentEntry(ev, studentId)
     root.correctionRunningStudentId = studentId
     root.setCorrectionStudentPatch(classId, studentId, { status: "running", error: "" })
@@ -4062,9 +3628,25 @@ Item {
     return !!(g && g.hybrid)
   }
 
+  // « Exercice de correction » (tâches à cocher) : d'abord réservé au
+  // Commentaire guidé, étendu à toutes les grilles le 2026-12-13 (Gabriel).
   function evaluationUsesBullets(ev) {
     var g = (ev && ev.gridId) ? CompetencyGrids.findGrid(ev.gridId) : null
+    return !!g
+  }
+
+  function evaluationIsGuided(ev) {
+    var g = (ev && ev.gridId) ? CompetencyGrids.findGrid(ev.gridId) : null
     return !!(g && g.bullets)
+  }
+
+  // Étiquettes des tâches : celles de la grille si elle en définit
+  // (Commentaire guidé), sinon une liste courte commune à toutes les grilles
+  // (les intitulés de section, « Aptitude à… », sont trop longs).
+  readonly property var defaultExerciseCategories: ["Compréhension", "Analyse et interprétation", "Méthode et construction", "Orthographe", "Syntaxe et ponctuation", "Style et niveau de langue"]
+  function exerciseCategoriesFor(grid) {
+    if (grid && grid.categories && grid.categories.length) return grid.categories
+    return root.defaultExerciseCategories
   }
 
   function commentBulletsCopyText(entry) {
@@ -4301,62 +3883,7 @@ Item {
   // inutilement cher"). Only folds in items Gabriel actually commented on;
   // validated/ignored items are left alone.
 
-  property bool correctionReformulating: false
   property var _reformulateContext: null // {classId, studentId, addressedIndexes: [...]}
-
-  function requestReformulateAppreciation(studentId) {
-    var ev = root.activeEvaluation()
-    var classId = root.currentCorrectionsClassId()
-    if (!ev || !classId) return
-    var entry = CorrectionsStore.studentEntry(ev, studentId)
-    if (!entry.appreciation) return
-    var items = CorrectionsStore.parseLogItems(entry.log)
-    var comments = []
-    var addressedIndexes = []
-    for (var i = 0; i < items.length; i++) {
-      var st = entry.logItemStates[String(i)]
-      if (st && st.status === "commented" && st.comment) {
-        comments.push({ item: items[i], comment: st.comment })
-        addressedIndexes.push(i)
-      }
-    }
-    if (comments.length === 0) return
-    root._reformulateContext = { classId: classId, studentId: studentId, addressedIndexes: addressedIndexes }
-    root.correctionReformulating = true
-    var prompt = CorrectionPromptBuilder.buildReformulatePrompt({
-      currentAppreciation: entry.appreciation, comments: comments
-    })
-    reformulateProc.command = ClaudeRunner.buildCommand(prompt)
-    reformulateProc.running = false
-    reformulateProc.running = true
-  }
-
-  Process {
-    id: reformulateProc
-    stdout: StdioCollector { id: reformulateOut; waitForEnd: true }
-    stderr: StdioCollector { id: reformulateErr; waitForEnd: true }
-    onExited: function(exitCode) {
-      root.correctionReformulating = false
-      var ctx = root._reformulateContext
-      root._reformulateContext = null
-      if (!ctx) return
-      if (exitCode !== 0) {
-        root.correctionCopyFeedback = (reformulateErr.text || "Échec de la reformulation.").slice(0, 200)
-        correctionCopyFeedbackTimer.restart()
-        return
-      }
-      var newText = (reformulateOut.text || "").trim()
-      if (!newText) return
-      var ev = CorrectionsStore.getEvaluation(root.corrections, ctx.classId)
-      var entry = ev ? CorrectionsStore.studentEntry(ev, ctx.studentId) : CorrectionsStore.emptyStudentEntry()
-      var states = {}
-      for (var k in entry.logItemStates) states[k] = entry.logItemStates[k]
-      for (var i = 0; i < ctx.addressedIndexes.length; i++) {
-        states[String(ctx.addressedIndexes[i])] = { status: "validated", comment: "" }
-      }
-      root.setCorrectionStudentPatch(ctx.classId, ctx.studentId, { appreciation: newText, logItemStates: states })
-    }
-  }
 
   // Gabriel's own progress marker (see CorrectionsStore.js header comment
   // on the `reviewed` field) — lets a multi-day review session (several
@@ -4369,35 +3896,26 @@ Item {
     root.setCorrectionStudentPatch(classId, studentId, { reviewed: !entry.reviewed })
   }
 
-  // Validates one of the agent's three proposed grades for a student —
-  // clicking the already-selected one clears the selection instead of
-  // re-selecting it (see Gabriel, 2026-09-13: click turns it green).
-  function selectCorrectionGrade(studentId, gradeKey) {
+  // ---- log popover actions ------------------------------------------------
+
+  // « 🔁 Relancer la lecture » (Gabriel, 2026-12-13) : transmet à l'agent les
+  // entrées validées et commentées du Log (les ignorées et les non traitées
+  // ne sont pas transmises), puis recorrige entièrement la copie — les cases
+  // de la grille sont réécrites, l'appréciation manuelle est conservée.
+  function relaunchReadingWithLogFeedback(studentId) {
     var classId = root.currentCorrectionsClassId()
     var ev = root.activeEvaluation()
-    if (!ev) return
+    if (!classId || !ev) return
     var entry = CorrectionsStore.studentEntry(ev, studentId)
-    var next = entry.selectedGrade === gradeKey ? "" : gradeKey
-    root.setCorrectionStudentPatch(classId, studentId, { selectedGrade: next })
+    var feedback = CompetencyPromptBuilder.buildTeacherFeedback(CorrectionsStore.parseLogItems(entry.log), entry.logItemStates)
+    root.setCorrectionStudentPatch(classId, studentId, { addendum: feedback })
+    root.requestCorrectStudent(studentId)
+    root.closeCorrectionLog()
   }
-
-  // ---- log popover actions: hand-edit / one-shot addendum + recorrect ----
 
   // Bypasses the agent entirely — a fix too small to justify a re-run.
   function saveCorrectionAppreciation(studentId, text) {
     root.setCorrectionStudentPatch(root.currentCorrectionsClassId(), studentId, { appreciation: String(text || "").trim() })
-  }
-
-  // Saved without triggering a run, so Gabriel can jot it down now and
-  // relaunch later from the row's own "🔁 Recorriger" button.
-  function saveCorrectionAddendum(studentId, text) {
-    root.setCorrectionStudentPatch(root.currentCorrectionsClassId(), studentId, { addendum: String(text || "").trim() })
-  }
-
-  function recorrectWithAddendum(studentId, addendumText) {
-    root.saveCorrectionAddendum(studentId, addendumText)
-    root.requestCorrectStudent(studentId)
-    root.closeCorrectionLog()
   }
 
   // ---- manuscrit/tapuscrit settings popover -------------------------------
@@ -4434,14 +3952,6 @@ Item {
     if (!isException) return ev.writingMode
     return ev.writingMode === "manuscrit" ? "tapuscrit" : "manuscrit"
   }
-
-  // ---- agent "générer" wizard placeholder ---------------------------------
-  // The consignes counterpart (ui/ConsignesWizardPopover.qml + its save
-  // plumbing) is retired — consigne.md is now generated automatically at
-  // évaluation-creation time, see finishCorrectionCreation()/
-  // finalizeCorrectionCreation() above (Gabriel, 2026-09-24). The popover
-  // file itself is left on disk, unwired, rather than deleted (this plugin
-  // has uncommitted work, so there's no git history to recover it from).
 
 
   // ---- final Typst export placeholder (waiting on the sticker-sheet
@@ -5856,7 +5366,6 @@ Item {
           || root.classSettingsOpen || root.incompatOpen || root.drawExclusionOpen || root.groupExclusionOpen || root.pathBarMode !== ""
           || root.deleteClassPendingId !== "" || root.resetDrawsConfirmOpen || root.syncSettingsOpen
           || root.correctionReplaceConfirmOpen || root.archivesPopoverOpen
-          || root.correctionConsignesOverwriteConfirmOpen
           || root.correctionWritingPopoverOpen
           || root.correctionLogPopoverStudentId !== ""
           || root.resetEvaluationStudentConfirmOpen || root.resetEvaluationClassConfirmOpen
@@ -5971,7 +5480,7 @@ Item {
                 bordered: true
                 foreground: root.foreground
                 accent: root.accent
-                tooltipText: (root.syncDir !== "" ? ("Synchronisée vers : " + root.syncDir) : "Synchronisation désactivée") + " · Agent par défaut : " + (root.agentPath || "non configuré")
+                tooltipText: (root.syncDir !== "" ? ("Synchronisée vers : " + root.syncDir) : "Synchronisation désactivée")
                 onClicked: root.openSyncSettings()
               }
             }
@@ -6033,8 +5542,8 @@ Item {
                   { value: "tirage", label: "🎲 Tirage au sort" },
                   { value: "groupes", label: "👥 Groupes" },
                   { value: "appreciations", label: "✍ Appréciations" },
-                  { value: "corrections", label: "📝 Corrections" },
-                  { value: "evaluation", label: "📋 Eval. Compétences" },
+                  { value: "corrections", label: "📝 Correction Auto" },
+                  { value: "evaluation", label: "📋 Correction Manuelle" },
                   { value: "assistant", label: "🔎 Assistant de correction" },
                   { value: "questionnaire", label: "🧾 Questionnaire" },
                   { value: "exercices", label: "📚 Exercices" }
@@ -7147,7 +6656,7 @@ Item {
                     Dropdown {
                       width: parent.width
                       options: [
-                        { value: "", label: "Une appréciation rédigée (devoir rédigé)" },
+                        { value: "", label: "Une grille de compétences remplie (devoir rédigé)" },
                         { value: "questionnaire", label: "Une grille de questionnaire cochée (sans appréciation)" }
                       ]
                       value: root.correctionDraftPipeline
@@ -7169,36 +6678,10 @@ Item {
                   }
 
                   Column {
-                    visible: root.correctionDraftGridId === "" && !root.correctionDraftIsQuestionnaire
-                    width: parent.width
-                    spacing: Style.spacing.xxs
-                    Text { text: "Type d'exercice"; color: Qt.darker(root.foreground, 1.4); font.family: root.fontFamily; font.pixelSize: Style.font.caption; font.bold: true }
-                    Dropdown {
-                      width: parent.width
-                      options: [{ value: "", label: "— Choisir un type d'exercice —" }].concat(ExerciseTypes.TYPES)
-                      value: root.correctionDraftExerciseType
-                      foreground: root.foreground
-                      background: root.background
-                      accent: root.accent
-                      fontFamily: root.fontFamily
-                      onChanged: function(v) { root.correctionDraftExerciseType = v; root.applyStructureDefaultsForType(v) }
-                    }
-                    Text {
-                      visible: root.correctionDraftExerciseType !== ""
-                      width: parent.width
-                      text: "Aucun gabarit de consignes n'est écrit pour ce type d'exercice — les compléments ci-dessous devront porter l'intégralité des attentes (le barème a sa propre case plus bas)."
-                      color: Qt.darker(root.foreground, 1.4)
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.bodySmall
-                      wrapMode: Text.WordWrap
-                    }
-                  }
-
-                  Column {
                     visible: !root.correctionDraftIsQuestionnaire
                     width: parent.width
                     spacing: Style.spacing.xxs
-                    Text { text: "Grille de compétences (pipeline agent)"; color: Qt.darker(root.foreground, 1.4); font.family: root.fontFamily; font.pixelSize: Style.font.caption; font.bold: true }
+                    Text { text: "Grille de compétences"; color: Qt.darker(root.foreground, 1.4); font.family: root.fontFamily; font.pixelSize: Style.font.caption; font.bold: true }
                     Dropdown {
                       width: parent.width
                       // Filtered against CorrectionsStore.GRID_IDS (not just
@@ -7208,7 +6691,7 @@ Item {
                       // persist (sanitizeEvaluationParams resets gridId to
                       // "" on the next load), which is worse than just not
                       // offering it. Found by Gabriel, 2026-10-02.
-                      options: [{ value: "", label: "— Aucune (ancien pipeline, une appréciation directe) —" }].concat(CompetencyGrids.GRIDS.filter(function(g) { return CorrectionsStore.GRID_IDS.indexOf(g.id) !== -1 }).map(function(g) { return { value: g.id, label: g.name } }))
+                      options: [{ value: "", label: "— Choisir une grille —" }].concat(CompetencyGrids.GRIDS.filter(function(g) { return CorrectionsStore.GRID_IDS.indexOf(g.id) !== -1 }).map(function(g) { return { value: g.id, label: g.name } }))
                       value: root.correctionDraftGridId
                       foreground: root.foreground
                       background: root.background
@@ -7219,7 +6702,7 @@ Item {
                     Text {
                       visible: root.correctionDraftGridId !== ""
                       width: parent.width
-                      text: "L'agent remplira cette grille en lisant chaque copie, puis en rédigera l'appréciation — au lieu de rédiger directement une appréciation libre. Le type d'exercice, le niveau de surinterprétation et le niveau de détail ci-dessus n'ont aucun effet pour ce pipeline."
+                      text: "L'agent remplit cette grille en lisant chaque copie. L'appréciation reste à rédiger par vous."
                       color: Qt.darker(root.foreground, 1.4)
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.bodySmall
@@ -7463,55 +6946,10 @@ Item {
                     spacing: Style.spacing.md
                     Text { text: "Paramètres de cette évaluation"; color: root.foreground; font.family: root.fontFamily; font.pixelSize: Style.font.body; font.bold: true }
 
-                    // Only feeds consigne.md (ConsignesBuilder), never
-                    // generated at all once a grille is selected — see
-                    // requestCreateEvaluation()/finalizeCorrectionCreation().
-                    // Gabriel, 2026-10-02: hidden in grid mode, same
-                    // convention as "Type d'exercice"/"Niveau de
-                    // surinterprétation"/"Niveau de détail" above.
-                    Dropdown {
-                      visible: root.correctionDraftGridId === "" && !root.correctionDraftIsQuestionnaire
-                      width: parent.width
-                      label: "Nature de l'évaluation"
-                      options: ConsignesBuilder.NATURE_OPTIONS
-                      value: root.correctionDraftNature
-                      foreground: root.foreground
-                      background: root.background
-                      accent: root.accent
-                      fontFamily: root.fontFamily
-                      onChanged: function(v) { root.correctionDraftNature = v }
-                    }
-
-                    Dropdown {
-                      visible: root.correctionDraftGridId === "" && !root.correctionDraftIsQuestionnaire
-                      width: parent.width
-                      label: "Type d'évaluation"
-                      options: ConsignesBuilder.TYPE_OPTIONS
-                      value: root.correctionDraftType
-                      foreground: root.foreground
-                      background: root.background
-                      accent: root.accent
-                      fontFamily: root.fontFamily
-                      onChanged: function(v) { root.correctionDraftType = v }
-                    }
-
-                    NumberField {
-                      visible: root.correctionDraftGridId === "" && !root.correctionDraftIsQuestionnaire
-                      label: "Durée de l'épreuve (minutes)"
-                      value: root.correctionDraftDuree
-                      from: 5
-                      to: 600
-                      stepSize: 5
-                      foreground: root.foreground
-                      accent: root.accent
-                      fontFamily: root.fontFamily
-                      onModified: function(v) { root.correctionDraftDuree = v }
-                    }
-
                     Dropdown {
                       width: parent.width
                       label: "Niveau de classe"
-                      options: ConsignesBuilder.NIVEAU_CLASSE_OPTIONS
+                      options: [{ value: "2nde", label: "2nde" }, { value: "1ere", label: "1ère" }, { value: "terminale", label: "Terminale" }]
                       value: root.correctionDraftNiveauClasse
                       foreground: root.foreground
                       background: root.background
@@ -7553,336 +6991,7 @@ Item {
                       }
                     }
 
-                    Toggle {
-                      visible: root.correctionDraftGridId === "" && !root.correctionDraftIsQuestionnaire
-                      width: parent.width
-                      label: "Prise de notes acceptée"
-                      description: "Sinon, une rédaction complète est exigée."
-                      checked: root.correctionDraftPriseDeNotes
-                      foreground: root.foreground
-                      accent: root.accent
-                      fontFamily: root.fontFamily
-                      onClicked: root.correctionDraftPriseDeNotes = !root.correctionDraftPriseDeNotes
-                    }
 
-                    Toggle {
-                      visible: root.correctionDraftGridId === "" && !root.correctionDraftIsQuestionnaire
-                      width: parent.width
-                      label: "Sujet à traiter intégralement"
-                      description: "Coché = une copie incomplète doit être signalée comme telle."
-                      checked: root.correctionDraftCompletudeExigee
-                      foreground: root.foreground
-                      accent: root.accent
-                      fontFamily: root.fontFamily
-                      onClicked: root.correctionDraftCompletudeExigee = !root.correctionDraftCompletudeExigee
-                    }
-
-
-                    Dropdown {
-                      visible: root.correctionDraftGridId === "" && !root.correctionDraftIsQuestionnaire
-                      width: parent.width
-                      label: "Niveau de surinterprétation"
-                      options: ConsignesBuilder.SURINTERPRETATION_OPTIONS
-                      value: root.correctionDraftSurinterpretation
-                      foreground: root.foreground
-                      background: root.background
-                      accent: root.accent
-                      fontFamily: root.fontFamily
-                      onChanged: function(v) { root.correctionDraftSurinterpretation = v }
-                    }
-
-                    Dropdown {
-                      visible: root.correctionDraftGridId === "" && !root.correctionDraftIsQuestionnaire
-                      width: parent.width
-                      label: "Niveau de détail de l'appréciation"
-                      options: ConsignesBuilder.DETAIL_OPTIONS
-                      value: root.correctionDraftNiveauDetail
-                      foreground: root.foreground
-                      background: root.background
-                      accent: root.accent
-                      fontFamily: root.fontFamily
-                      onChanged: function(v) { root.correctionDraftNiveauDetail = v }
-                    }
-                  }
-
-                  // ---- structure de l'appréciation (pipeline sans grille) ----
-                  // Gabriel, 2026-10-03: chaque partie est désormais optionnelle
-                  // plutôt qu'imposée — voir CorrectionPromptBuilder.build() et
-                  // applyStructureDefaultsForType() pour la précoche par type.
-
-                  Column {
-                    visible: root.correctionDraftGridId === "" && !root.correctionDraftIsQuestionnaire
-                    width: parent.width
-                    spacing: Style.spacing.md
-                    Text { text: "Structure de l'appréciation"; color: root.foreground; font.family: root.fontFamily; font.pixelSize: Style.font.body; font.bold: true }
-
-                    Toggle {
-                      width: parent.width
-                      label: "Partie \"Méthode\""
-                      description: "Organisation, démarche, structure du devoir — pertinent pour un exercice en rédaction continue (commentaire, dissertation, essai...), pas pour un questionnaire."
-                      checked: root.correctionDraftStructMethode
-                      foreground: root.foreground
-                      accent: root.accent
-                      fontFamily: root.fontFamily
-                      onClicked: root.correctionDraftStructMethode = !root.correctionDraftStructMethode
-                    }
-                    Column {
-                      visible: root.correctionDraftStructMethode
-                      width: parent.width
-                      spacing: Style.spacing.xxs
-                      Repeater {
-                        width: parent.width
-                        model: root.correctionDraftMethodeCriteres
-                        Row {
-                          width: parent.width
-                          spacing: Style.spacing.controlGap
-                          Text {
-                            width: parent.width - (root.correctionDraftNotee ? Style.space(170) : Style.space(40))
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: "• " + modelData.text
-                            color: root.foreground
-                            font.family: root.fontFamily
-                            font.pixelSize: Style.font.bodySmall
-                            wrapMode: Text.WordWrap
-                          }
-                          NumberField {
-                            visible: root.correctionDraftNotee
-                            width: Style.space(110)
-                            value: root.correctionDraftCriteriaPoints[modelData.id] || 0
-                            from: 0
-                            to: 20
-                            stepSize: 1
-                            foreground: root.foreground
-                            accent: root.accent
-                            fontFamily: root.fontFamily
-                            onModified: function(v) { root.setCriterionPoints(modelData.id, v) }
-                          }
-                          Button {
-                            text: "✕"
-                            bordered: true
-                            foreground: root.foreground
-                            accent: root.accent
-                            onClicked: root.removeCritere("methode", modelData.id)
-                          }
-                        }
-                      }
-                      Row {
-                        width: parent.width
-                        spacing: Style.spacing.controlGap
-                        TextField {
-                          id: methodeCritereField
-                          width: parent.width - Style.space(140)
-                          placeholderText: "Ajouter un critère précis…"
-                          foreground: root.foreground
-                          accent: root.accent
-                          maximumLength: 500
-                          Keys.onReturnPressed: { root.addCritere("methode", text); text = "" }
-                        }
-                        Button {
-                          text: "Ajouter le critère"
-                          bordered: true
-                          foreground: root.foreground
-                          accent: root.accent
-                          onClicked: { root.addCritere("methode", methodeCritereField.text); methodeCritereField.text = "" }
-                        }
-                      }
-                    }
-
-                    Toggle {
-                      width: parent.width
-                      label: "Partie \"Contenu\""
-                      description: "Compréhension, analyse, interprétation du texte."
-                      checked: root.correctionDraftStructContenu
-                      foreground: root.foreground
-                      accent: root.accent
-                      fontFamily: root.fontFamily
-                      onClicked: root.correctionDraftStructContenu = !root.correctionDraftStructContenu
-                    }
-                    Column {
-                      visible: root.correctionDraftStructContenu
-                      width: parent.width
-                      spacing: Style.spacing.xxs
-                      Repeater {
-                        width: parent.width
-                        model: root.correctionDraftContenuCriteres
-                        Row {
-                          width: parent.width
-                          spacing: Style.spacing.controlGap
-                          Text {
-                            width: parent.width - (root.correctionDraftNotee ? Style.space(170) : Style.space(40))
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: "• " + modelData.text
-                            color: root.foreground
-                            font.family: root.fontFamily
-                            font.pixelSize: Style.font.bodySmall
-                            wrapMode: Text.WordWrap
-                          }
-                          NumberField {
-                            visible: root.correctionDraftNotee
-                            width: Style.space(110)
-                            value: root.correctionDraftCriteriaPoints[modelData.id] || 0
-                            from: 0
-                            to: 20
-                            stepSize: 1
-                            foreground: root.foreground
-                            accent: root.accent
-                            fontFamily: root.fontFamily
-                            onModified: function(v) { root.setCriterionPoints(modelData.id, v) }
-                          }
-                          Button {
-                            text: "✕"
-                            bordered: true
-                            foreground: root.foreground
-                            accent: root.accent
-                            onClicked: root.removeCritere("contenu", modelData.id)
-                          }
-                        }
-                      }
-                      Row {
-                        width: parent.width
-                        spacing: Style.spacing.controlGap
-                        TextField {
-                          id: contenuCritereField
-                          width: parent.width - Style.space(140)
-                          placeholderText: "Ajouter un critère précis…"
-                          foreground: root.foreground
-                          accent: root.accent
-                          maximumLength: 500
-                          Keys.onReturnPressed: { root.addCritere("contenu", text); text = "" }
-                        }
-                        Button {
-                          text: "Ajouter le critère"
-                          bordered: true
-                          foreground: root.foreground
-                          accent: root.accent
-                          onClicked: { root.addCritere("contenu", contenuCritereField.text); contenuCritereField.text = "" }
-                        }
-                      }
-                    }
-
-                    Toggle {
-                      width: parent.width
-                      label: "Partie \"Expression écrite\""
-                      description: "Langue, orthographe, style, niveau de langue."
-                      checked: root.correctionDraftStructLangue
-                      foreground: root.foreground
-                      accent: root.accent
-                      fontFamily: root.fontFamily
-                      onClicked: root.correctionDraftStructLangue = !root.correctionDraftStructLangue
-                    }
-                    Column {
-                      visible: root.correctionDraftStructLangue
-                      width: parent.width
-                      spacing: Style.spacing.xxs
-                      Repeater {
-                        width: parent.width
-                        model: root.correctionDraftLangueCriteres
-                        Row {
-                          width: parent.width
-                          spacing: Style.spacing.controlGap
-                          Text {
-                            width: parent.width - (root.correctionDraftNotee ? Style.space(170) : Style.space(40))
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: "• " + modelData.text
-                            color: root.foreground
-                            font.family: root.fontFamily
-                            font.pixelSize: Style.font.bodySmall
-                            wrapMode: Text.WordWrap
-                          }
-                          NumberField {
-                            visible: root.correctionDraftNotee
-                            width: Style.space(110)
-                            value: root.correctionDraftCriteriaPoints[modelData.id] || 0
-                            from: 0
-                            to: 20
-                            stepSize: 1
-                            foreground: root.foreground
-                            accent: root.accent
-                            fontFamily: root.fontFamily
-                            onModified: function(v) { root.setCriterionPoints(modelData.id, v) }
-                          }
-                          Button {
-                            text: "✕"
-                            bordered: true
-                            foreground: root.foreground
-                            accent: root.accent
-                            onClicked: root.removeCritere("langue", modelData.id)
-                          }
-                        }
-                      }
-                      Row {
-                        width: parent.width
-                        spacing: Style.spacing.controlGap
-                        TextField {
-                          id: langueCritereField
-                          width: parent.width - Style.space(140)
-                          placeholderText: "Ajouter un critère précis…"
-                          foreground: root.foreground
-                          accent: root.accent
-                          maximumLength: 500
-                          Keys.onReturnPressed: { root.addCritere("langue", text); text = "" }
-                        }
-                        Button {
-                          text: "Ajouter le critère"
-                          bordered: true
-                          foreground: root.foreground
-                          accent: root.accent
-                          onClicked: { root.addCritere("langue", langueCritereField.text); langueCritereField.text = "" }
-                        }
-                      }
-                    }
-
-                    Toggle {
-                      width: parent.width
-                      label: "Évaluation notée ?"
-                      description: "Décoché, l'agent ne propose aucune note (N/A) pour ces copies."
-                      checked: root.correctionDraftNotee
-                      foreground: root.foreground
-                      accent: root.accent
-                      fontFamily: root.fontFamily
-                      onClicked: root.correctionDraftNotee = !root.correctionDraftNotee
-                    }
-                    Text {
-                      visible: root.correctionDraftNotee
-                      width: parent.width
-                      text: "Un critère sans points n'est pas noté (juste un point à vérifier dans la prose). Pour un critère pondéré : Palier 1 = 0 pt, Palier 2 = 1/3 des points, Palier 3 = 2/3, Palier 4 = la totalité — la note finale est la somme sur /20. Sans aucun critère pondéré, l'agent revient à proposer librement trois notes (sévère/neutre/bienveillante), calibrées par le barème ci-dessous."
-                      color: Qt.darker(root.foreground, 1.4)
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.bodySmall
-                      font.italic: true
-                      wrapMode: Text.WordWrap
-                    }
-                    Column {
-                      visible: root.correctionDraftNotee
-                      width: parent.width
-                      spacing: Style.spacing.xxs
-                      Text { text: "Barème"; color: Qt.darker(root.foreground, 1.4); font.family: root.fontFamily; font.pixelSize: Style.font.caption; font.bold: true }
-                      Rectangle {
-                        width: parent.width
-                        height: Style.space(88)
-                        radius: Style.cornerRadius
-                        color: Style.normalFillFor(root.foreground, root.accent)
-                        border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.3)
-                        border.width: 1
-                        ScrollView {
-                          anchors.fill: parent
-                          anchors.margins: Style.space(6)
-                          clip: true
-                          ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-                          TextArea {
-                            id: correctionBaremeField
-                            wrapMode: TextArea.Wrap
-                            color: root.foreground
-                            font.family: root.fontFamily
-                            font.pixelSize: Style.font.body
-                            background: null
-                            text: root.correctionDraftBareme
-                            placeholderText: "Paliers ou barème indicatif, pour calibrer les notes proposées…"
-                            onTextChanged: root.correctionDraftBareme = text
-                          }
-                        }
-                      }
-                    }
                   }
 
                   Column {
@@ -7918,20 +7027,6 @@ Item {
                   }
 
                   PanelSeparator { foreground: root.foreground; width: parent.width }
-
-                  Text {
-                    // Le pipeline questionnaire ne lit ni agent.md ni
-                    // consigne.md : tout ce qu'il sait de la correction
-                    // tient dans la grille et dans la case "Consignes
-                    // pour l'agent" ci-dessus.
-                    visible: !root.correctionDraftIsQuestionnaire
-                    width: parent.width
-                    text: "Agent (markdown) : " + (root.agentPath || "non configuré") + " — réglage global, voir le bouton \"🔄 Synchro\" en haut."
-                    color: Qt.darker(root.foreground, 1.4)
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.bodySmall
-                    wrapMode: Text.WrapAnywhere
-                  }
 
                   Text {
                     visible: root.correctionCreateError !== ""
@@ -8039,17 +7134,6 @@ Item {
                         foreground: root.foreground
                         accent: root.accent
                         onClicked: root.openWeightsPopover()
-                      }
-                      Dropdown {
-                        visible: !!(root.activeEvaluation() && !root.activeEvaluation().gridId && root.activeEvaluation().pipeline !== "questionnaire")
-                        width: Style.space(160)
-                        options: ConsignesBuilder.DETAIL_OPTIONS
-                        value: root.activeEvaluation() ? root.activeEvaluation().niveauDetail : "moyen"
-                        foreground: root.foreground
-                        background: root.background
-                        accent: root.accent
-                        fontFamily: root.fontFamily
-                        onChanged: function(v) { root.setEvaluationNiveauDetail(v) }
                       }
                       Button {
                         text: "🆕 Nouvelle évaluation"
@@ -8221,6 +7305,18 @@ Item {
                       onClicked: root.exportCompetencyCsv()
                     }
                     Button {
+                      readonly property int missing: root.exerciseMissingStudentIds().length
+                      visible: root.exerciseQueueTotal > 0 || missing > 0
+                      text: root.exerciseQueueTotal > 0
+                        ? ("⏹ Exercices : " + (root.exerciseQueueTotal - root.exerciseQueue.length) + "/" + root.exerciseQueueTotal + " — arrêter")
+                        : ("📝 Générer les exercices de correction (" + missing + " copie" + (missing > 1 ? "s" : "") + ")")
+                      bordered: true
+                      foreground: root.foreground
+                      accent: root.accent
+                      tooltipText: "Pour chaque copie corrigée qui n'a pas encore d'exercice : 5 tâches au plus, tirées de la grille telle qu'elle est maintenant, sans relire la copie"
+                      onClicked: root.exerciseQueueTotal > 0 ? root.cancelExerciseQueue() : root.startExerciseQueue()
+                    }
+                    Button {
                       text: "📑 Exporter toutes les grilles corrigées (.pdf)"
                       bordered: true
                       foreground: root.foreground
@@ -8268,18 +7364,10 @@ Item {
                           : (entry.status === "done" && entry.needsReview && !entry.reviewed) ? "#c98a3a"
                           : root.accent
 
-                        // Readability dot next to "Copier le code" — the agent's own
-                        // self-reported reading-difficulty level for this copy (see
-                        // CorrectionPromptBuilder's LISIBILITE step and Gabriel, 2026-09-18).
-                        // "" (no signal, ex. a pre-existing correction) shows no dot at all.
-                        readonly property color lisibiliteColor: entry.lisibilite === "illisible" ? Color.urgent
-                          : entry.lisibilite === "difficile" ? "#c98a3a"
-                          : root.gradeValidatedColor
-                        readonly property string lisibiliteLabel: entry.lisibilite === "illisible"
-                          ? "Copie jugée illisible par l'agent : il a renoncé à surinterpréter, appréciation et notes non fiables — à relire vous-même."
-                          : entry.lisibilite === "difficile"
-                          ? "Quelques passages ont gêné la lecture de l'agent (graphie ou organisation) — voir le log pour le détail."
-                          : "Copie bien lisible pour l'agent, aucun souci de compréhension."
+                        // Lisibilité (Gabriel, 2026-12-13) : pastille sur le bouton
+                        // « Log », d'après le pourcentage estimé par l'agent sur les
+                        // copies manuscrites — voir CorrectionsStore.lisibiliteLevel().
+                        readonly property string lisibiliteLevel: entry.status === "done" ? CorrectionsStore.lisibiliteLevel(entry.lisibilitePct, entry.log) : ""
 
                         Text {
                           text: Store.studentLabel(correctionRow.modelData)
@@ -8307,7 +7395,7 @@ Item {
                             : correctionRow.entry.status === "running" ? "Correction en cours…"
                             : correctionRow.entry.status === "error" ? ("Échec : " + correctionRow.entry.error)
                             : (correctionRow.usesQuestionnaire && correctionRow.entry.status === "done") ? root.questionnaireTallyLabel(correctionRow.modelData.id)
-                            : (correctionRow.usesBullets && correctionRow.entry.status === "done") ? (correctionRow.entry.commentBullets.length + " commentaire(s) — voir « Compétences ».")
+                            : (correctionRow.usesBullets && correctionRow.entry.status === "done") ? (correctionRow.entry.commentBullets.length > 0 ? (correctionRow.entry.commentBullets.length + " tâche(s) d'exercice de correction — voir « Détails ».") : "Corrigée — voir « Détails ».")
                             : correctionRow.entry.appreciation !== "" ? correctionRow.entry.appreciation
                             : correctionRow.entry.copyPath !== "" ? "Copie rattachée, pas encore corrigée."
                             : "Copie non rattachée."
@@ -8325,7 +7413,7 @@ Item {
                         Text {
                           visible: !correctionRow.entry.excluded && correctionRow.entry.status === "done" && correctionRow.doubtCount > 0
                           width: parent.width
-                          text: "⚠ " + correctionRow.doubtCount + (correctionRow.doubtCount > 1 ? " critères où l'agent a hésité" : " critère où l'agent a hésité") + " — à trancher dans « Compétences »."
+                          text: "⚠ " + correctionRow.doubtCount + (correctionRow.doubtCount > 1 ? " critères où l'agent a hésité" : " critère où l'agent a hésité") + " — à trancher dans « Détails »."
                           color: "#c98a3a"
                           font.family: root.fontFamily
                           font.pixelSize: Style.font.bodySmall
@@ -8335,6 +7423,7 @@ Item {
 
                         readonly property bool usesGrid: !!(root.activeEvaluation() && root.activeEvaluation().gridId)
                         readonly property bool usesBullets: root.evaluationUsesBullets(root.activeEvaluation())
+                        readonly property bool usesGuided: root.evaluationIsGuided(root.activeEvaluation())
 
                         // "Commentaire guidé": 1/3-temps aménagement, ticked
                         // BEFORE launching the correction (Gabriel,
@@ -8342,7 +7431,7 @@ Item {
                         // Unrelated to the questionnaire's margin
                         // compensation button further down.
                         Toggle {
-                          visible: correctionRow.usesBullets && !correctionRow.entry.excluded
+                          visible: correctionRow.usesGuided && !correctionRow.entry.excluded
                           width: parent.width
                           label: "1/3 temps"
                           description: "Sous-partie II-b non exigée pour cet élève."
@@ -8351,22 +7440,6 @@ Item {
                           accent: root.accent
                           fontFamily: root.fontFamily
                           onClicked: root.setCorrectionStudentPatch(root.currentCorrectionsClassId(), correctionRow.modelData.id, { tiersTempsAmenage: !correctionRow.entry.tiersTempsAmenage })
-                        }
-
-                        ButtonGroup {
-                          visible: !correctionRow.entry.excluded && correctionRow.entry.status === "done" && !correctionRow.usesGrid && !correctionRow.usesQuestionnaire
-                          width: parent.width
-                          options: [
-                            { value: "severe", label: "Sévère : " + (correctionRow.entry.grades.severe || "—") },
-                            { value: "neutre", label: "Neutre : " + (correctionRow.entry.grades.neutre || "—") },
-                            { value: "bienveillante", label: "Bienveillante : " + (correctionRow.entry.grades.bienveillante || "—") }
-                          ]
-                          value: correctionRow.entry.selectedGrade
-                          foreground: root.foreground
-                          background: root.background
-                          accent: root.gradeValidatedColor
-                          fontFamily: root.fontFamily
-                          onChanged: function(value) { root.selectCorrectionGrade(correctionRow.modelData.id, value) }
                         }
 
                         // Grid-first pipeline's own grade: one exact number
@@ -8448,30 +7521,13 @@ Item {
                               onClicked: root.copyCorrectionAppreciation(correctionRow.usesBullets ? root.commentBulletsCopyText(correctionRow.entry) : correctionRow.entry.appreciation)
                             }
 
-                            Rectangle {
-                              visible: correctionRow.entry.lisibilite !== ""
-                              anchors.verticalCenter: parent.verticalCenter
-                              width: 10
-                              height: 10
-                              radius: 5
-                              color: correctionRow.lisibiliteColor
-
-                              MouseArea {
-                                id: lisibiliteDotArea
-                                anchors.fill: parent
-                                anchors.margins: -4
-                                hoverEnabled: true
-                              }
-                              ToolTip {
-                                visible: lisibiliteDotArea.containsMouse
-                                text: correctionRow.lisibiliteLabel
-                                delay: 300
-                              }
-                            }
                           }
                           Button {
                             visible: !correctionRow.entry.excluded
-                            text: "📄 Log"
+                            text: (correctionRow.lisibiliteLevel === "vert" ? "🟢 "
+                              : correctionRow.lisibiliteLevel === "jaune" ? "🟡 "
+                              : correctionRow.lisibiliteLevel === "rouge" ? "🔴 " : "📄 ") + "Log"
+                            tooltipText: correctionRow.lisibiliteLevel !== "" ? ("Lisibilité estimée par l'agent : " + correctionRow.entry.lisibilitePct + " %") : ""
                             bordered: true
                             foreground: root.foreground
                             accent: correctionRow.statusColor
@@ -8479,7 +7535,7 @@ Item {
                           }
                           Button {
                             visible: !correctionRow.entry.excluded && correctionRow.usesGrid
-                            text: "🧩 Compétences"
+                            text: "🧩 Détails"
                             bordered: true
                             foreground: root.foreground
                             accent: root.accent
@@ -9214,7 +8270,7 @@ Item {
                       bordered: true
                       foreground: root.foreground
                       accent: root.accent
-                      tooltipText: "Rend à l'élève 15 % de ses points perdus : note + 0,15 × (barème − note), arrondi au demi-point — même calcul que l'onglet Corrections"
+                      tooltipText: "Rend à l'élève 15 % de ses points perdus : note + 0,15 × (barème − note), arrondi au demi-point — même calcul que l'onglet Correction Auto"
                       onClicked: root.toggleEvaluationTiersTemps()
                     }
 
@@ -9572,14 +8628,12 @@ Item {
         anchors.fill: parent
         opened: root.syncSettingsOpen
         currentDir: root.syncDir
-        currentAgentPath: root.agentPath
         foreground: root.foreground
         background: root.background
         accent: root.accent
         fontFamily: root.fontFamily
         onDirConfirmed: function(dir) { root.confirmSyncDir(dir) }
         onDirCleared: root.clearSyncDir()
-        onAgentConfirmed: function(path) { root.setAgentPath(path) }
         onCanceled: root.closeSyncSettings()
       }
 
@@ -9665,23 +8719,18 @@ Item {
         needsReview: root.correctionLogEntry().needsReview
         reviewed: root.correctionLogEntry().reviewed
         error: root.correctionLogEntry().error
-        appreciation: root.correctionLogEntry().appreciation
-        addendum: root.correctionLogEntry().addendum
         copyPath: root.correctionLogEntry().copyPath
         logItems: root.correctionLogItems()
         logItemStates: root.correctionLogEntry().logItemStates
-        reformulating: root.correctionReformulating
+        lisibilitePct: root.correctionLogEntry().lisibilitePct
         foreground: root.foreground
         background: root.background
         accent: root.accent
         fontFamily: root.fontFamily
         onCanceled: root.closeCorrectionLog()
         onReviewedToggled: root.toggleCorrectionReviewed(root.correctionLogPopoverStudentId)
-        onAppreciationSaved: function(text) { root.saveCorrectionAppreciation(root.correctionLogPopoverStudentId, text) }
-        onAddendumSaved: function(text) { root.saveCorrectionAddendum(root.correctionLogPopoverStudentId, text) }
-        onRecorrectRequested: function(addendumText) { root.recorrectWithAddendum(root.correctionLogPopoverStudentId, addendumText) }
         onLogItemStatusChanged: function(index, status, comment) { root.setCorrectionLogItemState(root.correctionLogPopoverStudentId, index, status, comment) }
-        onReformulateRequested: root.requestReformulateAppreciation(root.correctionLogPopoverStudentId)
+        onRelaunchRequested: root.relaunchReadingWithLogFeedback(root.correctionLogPopoverStudentId)
         onCopyOpenRequested: root.openCorrectionCopy(root.correctionLogEntry().copyPath)
       }
 
@@ -9880,19 +8929,6 @@ Item {
         foreground: root.foreground
         onCanceled: root.cancelNewEvaluation()
         onConfirmed: root.confirmNewEvaluation()
-      }
-
-      ConfirmDialog {
-        anchors.fill: parent
-        opened: root.correctionConsignesOverwriteConfirmOpen
-        message: "Un fichier consigne.md existe déjà dans ce dossier. L'écraser avec les consignes générées pour cette évaluation ?"
-        cancelText: "Annuler"
-        confirmText: "Écraser"
-        selectedIndex: 0
-        background: root.background
-        foreground: root.foreground
-        onCanceled: root.cancelCorrectionConsignesOverwrite()
-        onConfirmed: root.finalizeCorrectionCreation()
       }
 
       ConfirmDialog {

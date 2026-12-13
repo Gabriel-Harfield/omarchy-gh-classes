@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls
 import qs.Commons
 import qs.Ui
+import "../lib/CorrectionsStore.js" as CorrectionsStore
 
 // "Log" overlay for one student's row in the Corrections table: shows why
 // the correction agent flagged (or didn't flag) this copy for review, or
@@ -10,7 +11,9 @@ import qs.Ui
 // CorrectionsStore.parseLogItems) renders as individually addressable
 // blocks Gabriel can validate/ignore/comment on — an older free-text log
 // (written before this format existed) falls back to the original single
-// block.
+// block. Since 2026-12-13: no more Appréciation / Complément blocks (they
+// duplicated « Détails ») ; « 🔁 Relancer la lecture » sends the validated
+// and commented entries back to the agent for a full re-reading.
 Item {
   id: root
 
@@ -24,15 +27,10 @@ Item {
   property bool needsReview: false
   property bool reviewed: false
   property string error: ""
-  property string appreciation: ""
-  property string addendum: ""
   property string copyPath: ""
   property var logItems: [] // [string, ...] — parsed from `log`, see CorrectionsStore.parseLogItems
   property var logItemStates: ({}) // { "<index>": { status, comment } }
-  property bool reformulating: false
-  // Whether the enlarged "Appréciation" editor overlay is open — reset
-  // every time the popover opens so it never carries over between students.
-  property bool expandOpen: false
+  property int lisibilitePct: -1 // -1 = pas d'estimation (tapuscrit, ancienne correction)
   property color foreground: Color.foreground
   property color background: Color.background
   property color accent: Color.accent
@@ -41,22 +39,11 @@ Item {
 
   signal canceled()
   signal reviewedToggled()
-  // Direct hand-edit of the appreciation text — bypasses the agent
-  // entirely, for a fix too small to justify a whole re-run.
-  signal appreciationSaved(string text)
-  // Saves the one-shot addendum without triggering a correction (ex. to
-  // jot it down now and relaunch later from the row's own button).
-  signal addendumSaved(string text)
-  // Saves the addendum (whatever is currently typed, even if "Enregistrer"
-  // was never clicked) AND immediately queues a re-run for this student.
-  signal recorrectRequested(string addendumText)
   // One log item's triage changed: status is "validated" | "ignored" |
-  // "commented" (comment only meaningful for the latter).
+  // "commented" | "pending" (a click on the active button undoes it).
   signal logItemStatusChanged(int index, string status, string comment)
-  // Cheaper alternative to recorrectRequested: revise the EXISTING
-  // appreciation from whatever items are currently "commented", without
-  // re-reading the copy at all.
-  signal reformulateRequested()
+  // Full re-reading of the copy with the validated + commented entries.
+  signal relaunchRequested()
   // Opens the copy in the system's default PDF viewer (same as the row's
   // own "👁 Voir la copie" button) — Gabriel tiles it next to this popover
   // himself via Hyprland rather than embedding a PDF renderer here
@@ -65,12 +52,15 @@ Item {
 
   readonly property bool hasItemizedLog: root.status === "done" && root.needsReview && root.logItems.length > 0
 
-  function hasCommentedItems() {
-    for (var k in root.logItemStates) {
-      if (root.logItemStates[k] && root.logItemStates[k].status === "commented") return true
-    }
-    return false
+  function countWithStatus(status) {
+    var n = 0
+    for (var i = 0; i < root.logItems.length; i++) if (root.itemStateFor(i).status === status) n++
+    return n
   }
+  readonly property int validatedCount: root.countWithStatus("validated")
+  readonly property int ignoredCount: root.countWithStatus("ignored")
+  readonly property int commentedCount: root.countWithStatus("commented")
+  readonly property int pendingCount: root.logItems.length - root.validatedCount - root.ignoredCount - root.commentedCount
 
   function itemStateFor(index) {
     var s = root.logItemStates[String(index)]
@@ -84,24 +74,6 @@ Item {
     if (st === "commented") return root.warningColor
     return root.foreground
   }
-
-  onOpenedChanged: {
-    if (opened) {
-      appreciationField.text = root.appreciation
-      addendumField.text = root.addendum
-    }
-    root.expandOpen = false
-  }
-  // Panel.qml declares `opened` before `appreciation`/`addendum` on this
-  // component, and both are bound off the same studentId change — QML
-  // evaluates sibling bindings in declaration order, so onOpenedChanged
-  // above can fire and copy a still-stale (often empty) `appreciation`
-  // before that property's own binding has caught up to the new student.
-  // These re-sync as soon as the up-to-date value actually lands, and also
-  // keep the box current if a recorrection/reformulation finishes while
-  // the popover is still open.
-  onAppreciationChanged: if (root.opened) appreciationField.text = root.appreciation
-  onAddendumChanged: if (root.opened) addendumField.text = root.addendum
 
   function bodyText() {
     if (root.status === "error") return root.error !== "" ? root.error : "La correction a échoué."
@@ -209,6 +181,18 @@ Item {
               textFormat: Text.PlainText
             }
 
+            Text {
+              readonly property string level: CorrectionsStore.lisibiliteLevel(root.lisibilitePct, root.log)
+              visible: root.status === "done" && level !== ""
+              width: parent.width
+              text: (level === "vert" ? "🟢" : level === "jaune" ? "🟡" : "🔴") + " Lisibilité estimée par l'agent : " + root.lisibilitePct + " % des phrases comprises avec certitude"
+                + (level === "jaune" && root.lisibilitePct >= CorrectionsStore.LISIBILITE_SEUIL_VERT ? " (au moins un passage majeur ou illisible)" : "")
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+              wrapMode: Text.WordWrap
+            }
+
             Button {
               text: "👁 Voir la copie"
               bordered: true
@@ -297,17 +281,17 @@ Item {
                       bordered: true
                       foreground: root.foreground
                       accent: root.accent
-                      onClicked: { logItemRow.commentOpen = false; root.logItemStatusChanged(logItemRow.index, "validated", "") }
+                      onClicked: { logItemRow.commentOpen = false; root.logItemStatusChanged(logItemRow.index, logItemRow.itemState.status === "validated" ? "pending" : "validated", "") }
                     }
                     Button {
                       text: logItemRow.itemState.status === "ignored" ? "🚫 Ignoré" : "🚫 Ignorer"
                       bordered: true
                       foreground: root.foreground
                       accent: root.accent
-                      onClicked: { logItemRow.commentOpen = false; root.logItemStatusChanged(logItemRow.index, "ignored", "") }
+                      onClicked: { logItemRow.commentOpen = false; root.logItemStatusChanged(logItemRow.index, logItemRow.itemState.status === "ignored" ? "pending" : "ignored", "") }
                     }
                     Button {
-                      text: "💬 Commenter"
+                      text: logItemRow.itemState.status === "commented" ? "💬 Commenté" : "💬 Commenter"
                       bordered: true
                       foreground: root.foreground
                       accent: logItemRow.itemState.status === "commented" ? root.warningColor : root.accent
@@ -323,7 +307,7 @@ Item {
                       id: itemCommentField
                       width: parent.width
                       text: logItemRow.itemState.comment
-                      placeholderText: "Instruction pour l'agent sur ce point précis…"
+                      placeholderText: "Expliquez à l'agent ce qui ne va pas sur ce point…"
                       foreground: root.foreground
                       accent: root.accent
                       maximumLength: 500
@@ -344,120 +328,34 @@ Item {
               }
             }
 
+            // ---- relance de la lecture avec les retours ----
             Column {
-              visible: root.status === "done"
+              visible: root.hasItemizedLog
               width: parent.width
-              spacing: Style.spacing.xxs
+              spacing: Style.spacing.xs
 
-              Row {
+              Text {
                 width: parent.width
-                spacing: Style.spacing.controlGap
-                Text { anchors.verticalCenter: parent.verticalCenter; text: "Appréciation"; color: Qt.darker(root.foreground, 1.4); font.family: root.fontFamily; font.pixelSize: Style.font.caption; font.bold: true }
-                Button {
-                  anchors.verticalCenter: parent.verticalCenter
-                  text: "🔍 Agrandir"
-                  bordered: true
-                  foreground: root.foreground
-                  accent: root.accent
-                  onClicked: {
-                    expandField.text = appreciationField.text
-                    root.expandOpen = true
-                  }
-                }
+                text: "✔ " + root.validatedCount + " validé(s) · 💬 " + root.commentedCount + " commenté(s) · 🚫 " + root.ignoredCount + " ignoré(s) · " + root.pendingCount + " non traité(s)"
+                color: Qt.darker(root.foreground, 1.3)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                wrapMode: Text.WordWrap
               }
-              Rectangle {
+              Text {
                 width: parent.width
-                height: Style.space(96)
-                radius: Style.cornerRadius
-                color: Style.normalFillFor(root.foreground, root.accent)
-                border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.3)
-                border.width: 1
-                ScrollView {
-                  anchors.fill: parent
-                  anchors.margins: Style.space(6)
-                  clip: true
-                  ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-                  TextArea {
-                    id: appreciationField
-                    wrapMode: TextArea.Wrap
-                    color: root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.body
-                    background: null
-                    placeholderText: "Corriger le texte de l'appréciation à la main…"
-                  }
-                }
+                text: "L'agent relit toute la copie : les points validés et commentés lui sont transmis, les ignorés et les non traités ne le sont pas. Les cases de la grille sont réécrites (vos modifications à la main dans « Détails » sont perdues) ; l'appréciation est conservée."
+                color: Qt.darker(root.foreground, 1.5)
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                wrapMode: Text.WordWrap
               }
-              Row {
-                spacing: Style.spacing.controlGap
-                Button {
-                  text: "💾 Enregistrer l'appréciation"
-                  bordered: true
-                  foreground: root.foreground
-                  accent: root.accent
-                  onClicked: root.appreciationSaved(appreciationField.text)
-                }
-                Button {
-                  text: root.reformulating ? "✨ Reformulation en cours…" : "✨ Reformuler à partir des commentaires"
-                  bordered: true
-                  // The shared Button component has no built-in visual state for
-                  // `enabled: false` (no dimming) — without this, a disabled
-                  // button looks identical to an active one and a click on it
-                  // silently does nothing. Dim it by hand so "no commented item
-                  // yet" is visible at a glance instead of looking like a bug.
-                  enabled: !root.reformulating && root.hasCommentedItems()
-                  foreground: (!root.reformulating && root.hasCommentedItems()) ? root.foreground : Qt.darker(root.foreground, 1.7)
-                  accent: (!root.reformulating && root.hasCommentedItems()) ? root.accent : Qt.darker(root.foreground, 1.7)
-                  onClicked: root.reformulateRequested()
-                }
-              }
-            }
-
-            Column {
-              visible: root.status === "done" || root.status === "error"
-              width: parent.width
-              spacing: Style.spacing.xxs
-
-              Text { text: "Complément pour l'agent (usage unique, à la prochaine correction complète)"; color: Qt.darker(root.foreground, 1.4); font.family: root.fontFamily; font.pixelSize: Style.font.caption; font.bold: true }
-              Rectangle {
-                width: parent.width
-                height: Style.space(72)
-                radius: Style.cornerRadius
-                color: Style.normalFillFor(root.foreground, root.accent)
-                border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.3)
-                border.width: 1
-                ScrollView {
-                  anchors.fill: parent
-                  anchors.margins: Style.space(6)
-                  clip: true
-                  ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-                  TextArea {
-                    id: addendumField
-                    wrapMode: TextArea.Wrap
-                    color: root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.body
-                    background: null
-                    placeholderText: "Ex. \"le mot que tu lis comme X est en fait Y\"…"
-                  }
-                }
-              }
-              Row {
-                spacing: Style.spacing.controlGap
-                Button {
-                  text: "💾 Enregistrer"
-                  bordered: true
-                  foreground: root.foreground
-                  accent: root.accent
-                  onClicked: root.addendumSaved(addendumField.text)
-                }
-                Button {
-                  text: "🔁 Recorriger entièrement avec ce complément"
-                  bordered: true
-                  foreground: root.foreground
-                  accent: root.accent
-                  onClicked: root.recorrectRequested(addendumField.text)
-                }
+              Button {
+                text: "🔁 Relancer la lecture"
+                bordered: true
+                foreground: root.foreground
+                accent: root.accent
+                onClicked: root.relaunchRequested()
               }
             }
 
@@ -479,116 +377,6 @@ Item {
                 accent: root.accent
                 onClicked: root.canceled()
               }
-            }
-          }
-        }
-      }
-    }
-  }
-
-  // Enlarged read/edit view for the appreciation — a long AI-generated text
-  // is unreadable in the small fixed box above, so this reuses the same
-  // draft (unsaved edits carry over both ways) in a much bigger card.
-  Rectangle {
-    visible: root.expandOpen
-    anchors.fill: parent
-    color: Util.alpha(root.background, 0.7)
-
-    MouseArea {
-      anchors.fill: parent
-      onClicked: {
-        appreciationField.text = expandField.text
-        root.expandOpen = false
-      }
-    }
-
-    BorderSurface {
-      id: expandCard
-      width: parent.width - Style.space(40)
-      height: parent.height - Style.space(40)
-      anchors.centerIn: parent
-      color: root.background
-      borderSpec: Border.flat(root.accent, Style.normalBorderWidth)
-      padding: Style.space(18)
-      radius: Style.cornerRadius
-
-      MouseArea { anchors.fill: parent; onClicked: {} }
-
-      Item {
-        anchors.fill: parent
-        anchors.topMargin: expandCard.contentTopInset
-        anchors.rightMargin: expandCard.contentRightInset
-        anchors.bottomMargin: expandCard.contentBottomInset
-        anchors.leftMargin: expandCard.contentLeftInset
-
-        Text {
-          id: expandTitle
-          anchors.top: parent.top
-          anchors.left: parent.left
-          anchors.right: parent.right
-          text: "Appréciation — " + root.studentLabel
-          color: root.foreground
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.title
-          font.bold: true
-          wrapMode: Text.WordWrap
-          textFormat: Text.PlainText
-        }
-
-        Row {
-          id: expandButtons
-          anchors.bottom: parent.bottom
-          anchors.left: parent.left
-          spacing: Style.spacing.controlGap
-          Button {
-            text: "💾 Enregistrer l'appréciation"
-            bordered: true
-            foreground: root.foreground
-            accent: root.accent
-            onClicked: {
-              appreciationField.text = expandField.text
-              root.appreciationSaved(expandField.text)
-              root.expandOpen = false
-            }
-          }
-          Button {
-            text: "Fermer"
-            bordered: true
-            foreground: root.foreground
-            accent: root.accent
-            onClicked: {
-              appreciationField.text = expandField.text
-              root.expandOpen = false
-            }
-          }
-        }
-
-        Rectangle {
-          anchors.top: expandTitle.bottom
-          anchors.topMargin: Style.spacing.lg
-          anchors.bottom: expandButtons.top
-          anchors.bottomMargin: Style.spacing.lg
-          anchors.left: parent.left
-          anchors.right: parent.right
-          radius: Style.cornerRadius
-          color: Style.normalFillFor(root.foreground, root.accent)
-          border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.3)
-          border.width: 1
-
-          ScrollView {
-            anchors.fill: parent
-            anchors.margins: Style.space(6)
-            clip: true
-            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-
-            TextArea {
-              id: expandField
-              wrapMode: TextArea.Wrap
-              color: root.foreground
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.body
-              background: null
-              placeholderText: "Corriger le texte de l'appréciation à la main…"
             }
           }
         }

@@ -70,14 +70,13 @@ Item {
   onOpenedChanged: {
     if (!opened) pendingRemoveBulletId = ""
     if (opened) {
-      appreciationField.text = root.appreciation
       summaryField.text = root.appreciation
       noteField.text = root.note
       bulletDraftField.text = ""
       root.includeJustificationsInExport = false
     }
   }
-  onAppreciationChanged: if (root.opened) { appreciationField.text = root.appreciation; summaryField.text = root.appreciation }
+  onAppreciationChanged: if (root.opened) summaryField.text = root.appreciation
   onNoteChanged: if (root.opened) noteField.text = root.note
 
   signal canceled()
@@ -194,7 +193,7 @@ Item {
             }
 
             Text {
-              text: "Compétences — " + root.studentLabel + (root.grid ? " (" + root.grid.name + ")" : "")
+              text: "Détails — " + root.studentLabel + (root.grid ? " (" + root.grid.name + ")" : "")
               color: root.foreground
               font.family: root.fontFamily
               font.pixelSize: Style.font.title
@@ -661,72 +660,6 @@ Item {
                 accent: root.accent
                 fontFamily: root.fontFamily
                 onClicked: root.pdfFlagChanged("pdfShowComments", !root.pdfShowComments)
-              }
-            }
-
-            Column {
-              visible: root.grid !== null && !root.bulletsMode
-              width: parent.width
-              spacing: Style.spacing.xxs
-
-              Text { text: "Appréciation"; color: Qt.darker(root.foreground, 1.4); font.family: root.fontFamily; font.pixelSize: Style.font.caption; font.bold: true }
-
-              Rectangle {
-                width: parent.width
-                height: Style.space(96)
-                radius: Style.cornerRadius
-                color: Style.normalFillFor(root.foreground, root.accent)
-                border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.3)
-                border.width: 1
-                ScrollView {
-                  anchors.fill: parent
-                  anchors.margins: Style.space(6)
-                  clip: true
-                  ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-                  TextArea {
-                    id: appreciationField
-                    wrapMode: TextArea.Wrap
-                    color: root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.body
-                    background: null
-                    placeholderText: "Facultatif — écrivez-la à la main ou cliquez sur « Rédiger l'appréciation » une fois les ⚠ tranchés. Si ce champ reste vide, la section n'apparaît pas dans le PDF."
-                  }
-                }
-              }
-
-              Row {
-                spacing: Style.spacing.controlGap
-                Button {
-                  text: "💾 Enregistrer l'appréciation"
-                  bordered: true
-                  foreground: root.foreground
-                  accent: root.accent
-                  onClicked: root.appreciationSaved(appreciationField.text)
-                }
-                Button {
-                  text: (root.regenerating && root.regeneratingKind === "summary") ? "🔄 Rédaction en cours…" : "🔄 Rédiger l'appréciation"
-                  bordered: true
-                  enabled: !root.regenerating
-                  foreground: root.foreground
-                  accent: root.accent
-                  tooltipText: "Résume les commentaires par critère tels qu'ils sont maintenant (paliers corrigés inclus), sans relire la copie. Remplace l'appréciation actuelle."
-                  onClicked: root.summaryRegenerateRequested(parseInt(root.summarySize, 10))
-                }
-                Dropdown {
-                  options: [
-                    { value: "150", label: "Bref (150 car.)" },
-                    { value: "300", label: "Moyen (300 car.)" },
-                    { value: "500", label: "Long (500 car.)" },
-                    { value: "0", label: "Libre" }
-                  ]
-                  value: root.summarySize
-                  foreground: root.foreground
-                  background: root.background
-                  accent: root.accent
-                  fontFamily: root.fontFamily
-                  onChanged: function(value) { root.summarySize = value }
-                }
               }
             }
 

@@ -25,6 +25,7 @@ import "lib/QuestionnaireGrid.js" as QuestionnaireGrid
 import "lib/QuestionnairePromptBuilder.js" as QuestionnairePromptBuilder
 import "lib/ClassReport.js" as ClassReport
 import "lib/BulletinTable.js" as BulletinTable
+import "lib/ConfrontationPromptBuilder.js" as ConfrontationPromptBuilder
 import "ui"
 
 // GH Classes: one tab per class, weighted-random draw, group generation
@@ -1873,7 +1874,7 @@ Item {
 
   // ---- per-copy correction runs (queued, one Claude process at a time) --
 
-  property var correctionQueue: [] // [{classId, studentId}, ...]
+  property var correctionQueue: [] // [{classId, studentId, confront?}, ...]
   property string correctionRunningStudentId: ""
   property var _correctionRunContext: null // {classId, studentId, runDir, appreciationPath, logPath}
   property string _correctionStderr: ""
@@ -1949,10 +1950,12 @@ Item {
     if (root.correctionQueue.length === 0) { root.processExerciseQueue(); return }
     var next = root.correctionQueue[0]
     root.correctionQueue = root.correctionQueue.slice(1)
-    root.startCorrectionRun(next.classId, next.studentId)
+    root.startCorrectionRun(next.classId, next.studentId, !!next.confront)
   }
 
-  function startCorrectionRun(classId, studentId) {
+  // confront = true : même préparation (dossier de run, copie anonymisée),
+  // mais la grille n'est pas refaite, voir startConfrontation().
+  function startCorrectionRun(classId, studentId, confront) {
     var ev = CorrectionsStore.getEvaluation(root.corrections, classId)
     var cls = Store.findClass(root.classes, classId)
     if (!ev || !cls) { root.processCorrectionQueue(); return }
@@ -1960,12 +1963,13 @@ Item {
     if (!entry.copyPath) { root.processCorrectionQueue(); return }
 
     root.correctionRunningStudentId = studentId
+    root.competencyRegenKind = confront ? "confront" : ""
     root.setCorrectionStudentPatch(classId, studentId, { status: "running", error: "" })
 
     var runId = Qt.formatDateTime(new Date(), "yyyyMMdd-hhmmss-zzz")
     var runDir = root.correctionRunsDir + "/" + ev.id + "/" + studentId + "-" + runId
     root._correctionRunContext = {
-      classId: classId, studentId: studentId, runDir: runDir,
+      classId: classId, studentId: studentId, runDir: runDir, confront: confront === true,
       appreciationPath: runDir + "/appreciation.typ", logPath: runDir + "/log.md",
       notesPath: runDir + "/notes.txt",
       // Anonymized copy of the student's PDF, read by Claude instead of the
@@ -2025,7 +2029,9 @@ Item {
       }
       var ctx = root._correctionRunContext
       var ev = ctx ? CorrectionsStore.getEvaluation(root.corrections, ctx.classId) : null
-      if (ev && ev.pipeline === "questionnaire") {
+      if (ctx && ctx.confront) {
+        root.startConfrontation()
+      } else if (ev && ev.pipeline === "questionnaire") {
         root.startQuestionnairePageRender()
       } else if (ev && ev.gridId) {
         root.startCompetencyGridFill()
@@ -2073,7 +2079,7 @@ Item {
     }
     if (ctx && kind !== "") {
       var tries = root._correctionRetries[ctx.studentId] || 0
-      var again = { classId: ctx.classId, studentId: ctx.studentId }
+      var again = { classId: ctx.classId, studentId: ctx.studentId, confront: !!ctx.confront }
       if (kind === "overload" && tries < 2) {
         // Transient overload: same copy again after a pause.
         var retries = root._correctionRetries
@@ -2097,7 +2103,9 @@ Item {
       var note = retried ? "Claude surchargé — nouvel essai automatique dans 1 minute."
         : paused ? "Lot en pause (quota ou surcharge) — cette copie sera relancée à la reprise."
         : String(message || "").slice(0, 500)
-      root.setCorrectionStudentPatch(ctx.classId, ctx.studentId, { status: "error", error: note })
+      // Une confrontation ratée ne touche pas à la correction, qui reste faite.
+      if (ctx.confront) root.setConfrontationError(ctx, note)
+      else root.setCorrectionStudentPatch(ctx.classId, ctx.studentId, { status: "error", error: note })
     }
     root._correctionRunContext = null
     root._competencyGrid = null
@@ -2184,8 +2192,10 @@ Item {
     questionnaireImagesListProc.running = false
     competencyBulletsProc.running = false
     competencySummaryProc.running = false
+    confrontationProc.running = false
     var ctx = root._correctionRunContext
-    if (ctx) root.setCorrectionStudentPatch(ctx.classId, ctx.studentId, { status: "error", error: "Correction annulée." })
+    if (ctx && ctx.confront) root.setConfrontationError(ctx, "Confrontation annulée.")
+    else if (ctx) root.setCorrectionStudentPatch(ctx.classId, ctx.studentId, { status: "error", error: "Correction annulée." })
     else root.releaseOrphanRunningCorrections()
     root._correctionRunContext = null
     root._competencyGrid = null
@@ -3377,7 +3387,9 @@ Item {
       reviewed: false,
       logItemStates: {},
       lisibilitePct: root._competencyLisibilitePct,
-      addendum: "" // retours de l'enseignant : usage unique, consommés par ce passage
+      addendum: "", // retours de l'enseignant : usage unique, consommés par ce passage
+      // Les remarques restent ; ce qui en avait été tiré portait sur l'ancienne grille.
+      confrontation: CorrectionsStore.emptyConfrontation()
     })
     root._correctionRunContext = null
     root._competencyGrid = null
@@ -3391,6 +3403,7 @@ Item {
   function finalizeCompetencyAppreciationOnly(keepAppreciation) {
     var ctx = root._correctionRunContext
     if (!ctx) return
+    root.clearConfrontationStale(ctx.classId, ctx.studentId, "staleBullets")
     root.setCorrectionStudentPatch(ctx.classId, ctx.studentId, {
       status: "done",
       appreciation: keepAppreciation ? undefined : root._competencyAppreciation,
@@ -3474,7 +3487,170 @@ Item {
     // Picking a cell by hand settles the agent's hesitation on that row.
     var doubts = {}
     for (var d in entry.competencyDoubts) if (d !== String(rowIndex)) doubts[d] = true
-    root.setCorrectionStudentPatch(classId, root.competencyGridPopoverStudentId, { competencyChecks: checks, competencyDoubts: doubts })
+    root.setCorrectionStudentPatch(classId, root.competencyGridPopoverStudentId, {
+      competencyChecks: checks, competencyDoubts: doubts,
+      // Cliquer une case tranche aussi la proposition issue des remarques.
+      confrontation: CorrectionsStore.confrontationWithoutRow(entry.confrontation, rowIndex)
+    })
+  }
+
+  // ---- remarques de l'enseignant confrontées à la grille -----------------
+  //
+  // Gabriel, 2026-12-15 : facultatif. Il dicte (Voxtype, qui écrit dans le
+  // champ actif) ou tape ses remarques quand il veut ; la confrontation,
+  // elle, n'est possible qu'une fois la copie corrigée, pour que les deux
+  // lectures restent indépendantes. L'agent ne change aucune case : il
+  // propose, dans « Détails », et Gabriel accepte ou garde.
+
+  function saveRemarques(classId, studentId, text) {
+    if (!classId || !studentId) return
+    var ev = CorrectionsStore.getEvaluation(root.corrections, classId)
+    if (!ev || CorrectionsStore.studentEntry(ev, studentId).remarques === text) return
+    root.setCorrectionStudentPatch(classId, studentId, { remarques: text })
+  }
+
+  function openRemarques(student) {
+    var ev = root.activeEvaluation()
+    if (!ev) return
+    remarquesPopover.open(root.currentCorrectionsClassId(), student.id, Store.studentLabel(student), CorrectionsStore.studentEntry(ev, student.id).remarques)
+  }
+
+  function remarquesEntry() {
+    var ev = root.activeEvaluation()
+    if (!ev || remarquesPopover.studentId === "") return CorrectionsStore.emptyStudentEntry()
+    return CorrectionsStore.studentEntry(ev, remarquesPopover.studentId)
+  }
+
+  function requestConfrontation(classId, studentId) {
+    var ev = CorrectionsStore.getEvaluation(root.corrections, classId)
+    if (!ev || !ev.gridId) return
+    var entry = CorrectionsStore.studentEntry(ev, studentId)
+    if (!entry.copyPath || entry.remarques.trim() === "" || Object.keys(entry.competencyChecks).length === 0) return
+    if (root.correctionRunningStudentId === studentId || root.isCorrectionQueued(studentId)) return
+    root.setCorrectionStudentPatch(classId, studentId, { confrontation: CorrectionsStore.confrontationWith(entry.confrontation, { error: "" }) })
+    root.correctionQueue = root.correctionQueue.concat([{ classId: classId, studentId: studentId, confront: true }])
+    root.processCorrectionQueue()
+  }
+
+  function startConfrontation() {
+    var ctx = root._correctionRunContext
+    if (!ctx) return
+    var ev = CorrectionsStore.getEvaluation(root.corrections, ctx.classId)
+    var grid = ev ? CompetencyGrids.findGrid(ev.gridId) : null
+    if (!grid) { root.finalizeCorrectionError("Grille de compétences introuvable pour cette évaluation."); return }
+    var entry = CorrectionsStore.studentEntry(ev, ctx.studentId)
+    var isWritingException = ev.writingExceptions.indexOf(ctx.studentId) !== -1
+    root._competencyGrid = grid
+    root._confrontationChecks = entry.competencyChecks
+    var prompt = ConfrontationPromptBuilder.buildPrompt({
+      gridName: grid.name, rows: grid.rows, gridRubricText: CompetencyGrids.buildGridRubricText(grid),
+      checks: entry.competencyChecks, justifications: entry.competencyJustifications,
+      remarks: entry.remarques,
+      copyPath: ctx.anonymizedCopyPath, sujetPath: ev.sujetPath, corrigePath: ev.corrigePath,
+      writingMode: isWritingException ? (ev.writingMode === "manuscrit" ? "tapuscrit" : "manuscrit") : ev.writingMode,
+      niveauClasse: ev.niveauClasse, complements: ev.complements,
+      guided: !!grid.bullets, tiersTemps: entry.tiersTempsAmenage
+    })
+    confrontationProc.command = ClaudeRunner.buildCheckCommand(prompt, root.correctionRunAgentOpts())
+    confrontationProc.running = false
+    confrontationProc.running = true
+  }
+
+  // La grille telle qu'envoyée à l'agent : une case que Gabriel change à la
+  // main pendant la confrontation prime sur ce que l'agent en dira.
+  property var _confrontationChecks: ({})
+
+  Process {
+    id: confrontationProc
+    stdout: StdioCollector { id: confrontationOut; waitForEnd: true }
+    stderr: StdioCollector { id: confrontationErr; waitForEnd: true }
+    onExited: function(exitCode) {
+      var ctx = root._correctionRunContext
+      if (!ctx || !ctx.confront || !root._competencyGrid) return
+      if (exitCode !== 0) {
+        root.finalizeCorrectionError((confrontationErr.text || confrontationOut.text || "Échec de la confrontation.").slice(0, 500))
+        return
+      }
+      var parsed = ConfrontationPromptBuilder.parse(confrontationOut.text || "", root._competencyGrid.rows, root._confrontationChecks)
+      if (!parsed.ok) { root.finalizeCorrectionError("Réponse de l'agent illisible : relancez la confrontation."); return }
+      var ev = CorrectionsStore.getEvaluation(root.corrections, ctx.classId)
+      var entry = CorrectionsStore.studentEntry(ev, ctx.studentId)
+      var proposals = {}
+      for (var k in parsed.proposals) {
+        if (entry.competencyChecks[k] === root._confrontationChecks[k]) proposals[k] = parsed.proposals[k]
+      }
+      root.setCorrectionStudentPatch(ctx.classId, ctx.studentId, {
+        status: "done", error: "",
+        confrontation: CorrectionsStore.confrontationWith(entry.confrontation, {
+          done: true, error: "", proposals: proposals, unmatched: parsed.unmatched
+        })
+      })
+      root._correctionRunContext = null
+      root._competencyGrid = null
+      root.correctionRunningStudentId = ""
+      root.processCorrectionQueue()
+    }
+  }
+
+  function setConfrontationError(ctx, message) {
+    var ev = CorrectionsStore.getEvaluation(root.corrections, ctx.classId)
+    if (!ev) return
+    var entry = CorrectionsStore.studentEntry(ev, ctx.studentId)
+    root.setCorrectionStudentPatch(ctx.classId, ctx.studentId, {
+      status: "done", confrontation: CorrectionsStore.confrontationWith(entry.confrontation, { error: String(message || "") })
+    })
+  }
+
+  function clearConfrontationStale(classId, studentId, field) {
+    var ev = CorrectionsStore.getEvaluation(root.corrections, classId)
+    if (!ev) return
+    var entry = CorrectionsStore.studentEntry(ev, studentId)
+    if (!entry.confrontation[field]) return
+    var patch = {}
+    patch[field] = false
+    root.setCorrectionStudentPatch(classId, studentId, { confrontation: CorrectionsStore.confrontationWith(entry.confrontation, patch) })
+  }
+
+  // « Accepter » / « Suivre ma remarque » : palier ET justification changent,
+  // puisque l'appréciation et l'exercice sont rédigés à partir des deux.
+  function acceptConfrontationRow(rowIndex) {
+    var classId = root.currentCorrectionsClassId()
+    var studentId = root.competencyGridPopoverStudentId
+    if (!classId || !studentId) return
+    var entry = root.competencyGridPopoverEntry()
+    var key = String(rowIndex)
+    var p = entry.confrontation.proposals[key]
+    if (!p) return
+    var checks = {}
+    for (var k in entry.competencyChecks) checks[k] = entry.competencyChecks[k]
+    checks[key] = p.col
+    var justifications = {}
+    for (var j in entry.competencyJustifications) justifications[j] = entry.competencyJustifications[j]
+    if (p.justification !== "") justifications[key] = p.justification
+    var doubts = {}
+    for (var d in entry.competencyDoubts) if (d !== key) doubts[d] = true
+    var conf = CorrectionsStore.confrontationWithoutRow(entry.confrontation, rowIndex)
+    if (entry.appreciation !== "") conf.staleAppreciation = true
+    if (entry.commentBullets.length > 0) conf.staleBullets = true
+    root.setCorrectionStudentPatch(classId, studentId, {
+      competencyChecks: checks, competencyJustifications: justifications, competencyDoubts: doubts, confrontation: conf
+    })
+  }
+
+  function dismissConfrontationRow(rowIndex) {
+    var classId = root.currentCorrectionsClassId()
+    if (!classId || !root.competencyGridPopoverStudentId) return
+    root.setCorrectionStudentPatch(classId, root.competencyGridPopoverStudentId, {
+      confrontation: CorrectionsStore.confrontationWithoutRow(root.competencyGridPopoverEntry().confrontation, rowIndex)
+    })
+  }
+
+  function dismissUnmatchedRemarks() {
+    var classId = root.currentCorrectionsClassId()
+    if (!classId || !root.competencyGridPopoverStudentId) return
+    root.setCorrectionStudentPatch(classId, root.competencyGridPopoverStudentId, {
+      confrontation: CorrectionsStore.confrontationWith(root.competencyGridPopoverEntry().confrontation, { unmatched: [] })
+    })
   }
 
   // ---- weights popover (creation AND on an existing évaluation) ----------
@@ -3512,6 +3688,7 @@ Item {
   function saveCompetencyAppreciation(studentId, text) {
     var classId = root.currentCorrectionsClassId()
     if (!classId || !studentId) return
+    root.clearConfrontationStale(classId, studentId, "staleAppreciation")
     root.setCorrectionStudentPatch(classId, studentId, { appreciation: String(text || "").trim() })
   }
 
@@ -3605,6 +3782,7 @@ Item {
         root.finalizeCorrectionError((competencySummaryErr.text || "Échec de la génération de l'appréciation.").slice(0, 500))
         return
       }
+      root.clearConfrontationStale(ctx.classId, ctx.studentId, "staleAppreciation")
       root.setCorrectionStudentPatch(ctx.classId, ctx.studentId, { status: "done", appreciation: text, error: "" })
       root._correctionRunContext = null
       root._competencyGrid = null
@@ -5367,7 +5545,7 @@ Item {
           || root.deleteClassPendingId !== "" || root.resetDrawsConfirmOpen || root.syncSettingsOpen
           || root.correctionReplaceConfirmOpen || root.archivesPopoverOpen
           || root.correctionWritingPopoverOpen
-          || root.correctionLogPopoverStudentId !== ""
+          || root.correctionLogPopoverStudentId !== "" || remarquesPopover.opened
           || root.resetEvaluationStudentConfirmOpen || root.resetEvaluationClassConfirmOpen
           || root.evaluationPairPendingId !== ""
           || root.evalCommentTagPopoverOpen || root.evalCommentBankPopoverOpen
@@ -7392,7 +7570,7 @@ Item {
                         Text {
                           width: parent.width
                           text: correctionRow.entry.excluded ? "Retiré(e) de la correction."
-                            : correctionRow.entry.status === "running" ? "Correction en cours…"
+                            : correctionRow.entry.status === "running" ? (root.competencyRegenKind === "confront" ? "Confrontation avec vos remarques…" : "Correction en cours…")
                             : correctionRow.entry.status === "error" ? ("Échec : " + correctionRow.entry.error)
                             : (correctionRow.usesQuestionnaire && correctionRow.entry.status === "done") ? root.questionnaireTallyLabel(correctionRow.modelData.id)
                             : (correctionRow.usesBullets && correctionRow.entry.status === "done") ? (correctionRow.entry.commentBullets.length > 0 ? (correctionRow.entry.commentBullets.length + " tâche(s) d'exercice de correction — voir « Détails ».") : "Corrigée — voir « Détails ».")
@@ -7419,6 +7597,22 @@ Item {
                           font.pixelSize: Style.font.bodySmall
                           font.bold: true
                           wrapMode: Text.WordWrap
+                        }
+
+                        // Propositions issues des remarques de Gabriel (2026-12-15).
+                        readonly property int proposalCount: Object.keys(entry.confrontation.proposals).length
+                        Text {
+                          visible: !correctionRow.entry.excluded && (correctionRow.proposalCount > 0 || correctionRow.entry.confrontation.error !== "")
+                          width: parent.width
+                          text: correctionRow.entry.confrontation.error !== ""
+                            ? ("🎙 Confrontation non aboutie : " + correctionRow.entry.confrontation.error)
+                            : ("🎙 " + correctionRow.proposalCount + (correctionRow.proposalCount > 1 ? " points" : " point") + " à trancher d'après vos remarques, dans « Détails ».")
+                          color: correctionRow.entry.confrontation.error !== "" ? Color.urgent : "#c98a3a"
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.bodySmall
+                          font.bold: true
+                          wrapMode: Text.WordWrap
+                          textFormat: Text.PlainText
                         }
 
                         readonly property bool usesGrid: !!(root.activeEvaluation() && root.activeEvaluation().gridId)
@@ -7532,6 +7726,15 @@ Item {
                             foreground: root.foreground
                             accent: correctionRow.statusColor
                             onClicked: root.openCorrectionLog(correctionRow.modelData.id)
+                          }
+                          Button {
+                            visible: !correctionRow.entry.excluded && correctionRow.usesGrid
+                            text: correctionRow.entry.remarques !== "" ? "🎙 Remarques ✓" : "🎙 Remarques"
+                            tooltipText: "Vos propres remarques sur la copie, dictées ou tapées, à confronter à la grille de l'agent (facultatif)"
+                            bordered: true
+                            foreground: root.foreground
+                            accent: root.accent
+                            onClicked: root.openRemarques(correctionRow.modelData)
                           }
                           Button {
                             visible: !correctionRow.entry.excluded && correctionRow.usesGrid
@@ -8744,6 +8947,10 @@ Item {
         checks: root.competencyGridPopoverEntry().competencyChecks
         justifications: root.competencyGridPopoverEntry().competencyJustifications
         doubts: root.competencyGridPopoverEntry().competencyDoubts
+        confrontation: root.competencyGridPopoverEntry().confrontation
+        onProposalAccepted: function(rowIndex) { root.acceptConfrontationRow(rowIndex) }
+        onProposalDismissed: function(rowIndex) { root.dismissConfrontationRow(rowIndex) }
+        onUnmatchedDismissed: root.dismissUnmatchedRemarks()
         appreciation: root.competencyGridPopoverEntry().appreciation
         bulletsMode: root.evaluationUsesBullets(root.activeEvaluation())
         bullets: root.competencyGridPopoverEntry().commentBullets
@@ -8776,6 +8983,23 @@ Item {
         onResetNoteOverrideRequested: root.resetCompetencyNoteOverride(root.competencyGridPopoverStudentId)
         onCopyOpenRequested: root.openCompetencyGridCopy()
         onExportRequested: function(includeJustifications) { root.requestExportCompetencyPdf(root.competencyGridPopoverStudentId, includeJustifications) }
+      }
+
+      RemarquesPopover {
+        id: remarquesPopover
+        anchors.fill: parent
+        zoom: root.popoverZoom
+        corrected: Object.keys(root.remarquesEntry().competencyChecks).length > 0
+        busy: root.remarquesEntry().status === "running" || root.isCorrectionQueued(remarquesPopover.studentId)
+        confrontation: root.remarquesEntry().confrontation
+        copyPath: root.remarquesEntry().copyPath
+        foreground: root.foreground
+        background: root.background
+        accent: root.accent
+        fontFamily: root.fontFamily
+        onSaved: function(classId, studentId, text) { root.saveRemarques(classId, studentId, text) }
+        onConfrontRequested: function(classId, studentId) { root.requestConfrontation(classId, studentId) }
+        onCopyOpenRequested: root.openCorrectionCopy(root.remarquesEntry().copyPath)
       }
 
       QuestionnaireGridPopover {

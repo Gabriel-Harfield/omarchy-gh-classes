@@ -20,6 +20,24 @@ Item {
   property var checks: ({}) // { "<rowIndex>": colIndex }
   property var justifications: ({}) // { "<rowIndex>": text }
   property var doubts: ({}) // { "<rowIndex>": true } — agent hesitated, Gabriel to decide
+  // Propositions tirées des remarques de Gabriel (2026-12-15), voir
+  // CorrectionsStore.emptyConfrontation().
+  property var confrontation: ({ done: false, error: "", proposals: {}, unmatched: [], staleAppreciation: false, staleBullets: false })
+  readonly property color proposalColor: "#e08a2e"
+  function proposalOf(rowIndex) { return root.confrontation.proposals[String(rowIndex)] || null }
+  readonly property string confrontationSummary: {
+    var n = { change: 0, complement: 0, conflict: 0 }
+    for (var k in root.confrontation.proposals) n[root.confrontation.proposals[k].kind]++
+    var parts = []
+    if (n.change > 0) parts.push(n.change + (n.change > 1 ? " changements proposés" : " changement proposé"))
+    if (n.complement > 0) parts.push(n.complement + (n.complement > 1 ? " compléments" : " complément"))
+    if (n.conflict > 0) parts.push(n.conflict + (n.conflict > 1 ? " désaccords" : " désaccord"))
+    if (parts.length > 0) return "🎙 Vos remarques : " + parts.join(", ") + " à trancher ci-dessous."
+    return root.confrontation.done ? "🎙 Vos remarques ont été confrontées à la grille : plus rien à trancher." : ""
+  }
+  signal proposalAccepted(int rowIndex)
+  signal proposalDismissed(int rowIndex)
+  signal unmatchedDismissed()
   property string appreciation: ""
   // "Effective" note: Gabriel's hand-typed override if he's saved one,
   // otherwise the live automatic calculation — this is what pre-fills the
@@ -245,6 +263,40 @@ Item {
               onClicked: root.pdfFlagChanged("pdfShowPlan", !root.pdfShowPlan)
             }
 
+            Text {
+              visible: root.grid !== null && root.confrontationSummary !== ""
+              width: parent.width
+              text: root.confrontationSummary
+              color: Object.keys(root.confrontation.proposals).length > 0 ? root.proposalColor : Qt.darker(root.foreground, 1.4)
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+              font.bold: true
+              wrapMode: Text.WordWrap
+            }
+
+            Column {
+              visible: root.confrontation.unmatched.length > 0
+              width: parent.width
+              spacing: Style.spacing.xxs
+
+              Text {
+                width: parent.width
+                text: "Remarques que l'agent n'a pas pu rattacher à un critère :\n" + root.confrontation.unmatched.map(function(t) { return "• " + t }).join("\n")
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                wrapMode: Text.WordWrap
+                textFormat: Text.PlainText
+              }
+              Button {
+                text: "Masquer"
+                bordered: true
+                foreground: root.foreground
+                accent: root.accent
+                onClicked: root.unmatchedDismissed()
+              }
+            }
+
             Row {
               id: gridRow
               visible: root.grid !== null
@@ -292,6 +344,9 @@ Item {
                   required property int index
                   width: table.width
                   spacing: Style.spacing.xxs
+                  readonly property var proposal: root.proposalOf(rowRoot.index)
+                  readonly property bool conflict: !!rowRoot.proposal && rowRoot.proposal.kind === "conflict"
+                  readonly property color markColor: rowRoot.conflict ? Color.urgent : root.proposalColor
 
                   Rectangle {
                     visible: !rowRoot.modelData.checkable
@@ -342,17 +397,18 @@ Item {
                         height: Style.space(28)
                         radius: Style.cornerRadius
                         property bool checked: root.checks[String(rowRoot.index)] === cell.index
-                        color: cell.checked
+                        property bool proposed: !!rowRoot.proposal && rowRoot.proposal.col === cell.index && !cell.checked
+                        color: cell.proposed ? Util.alpha(rowRoot.markColor, 0.18) : cell.checked
                           ? Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.18)
                           : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.04)
-                        border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.3)
-                        border.width: 1
+                        border.color: cell.proposed ? rowRoot.markColor : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.3)
+                        border.width: cell.proposed ? 2 : 1
 
                         Text {
                           anchors.centerIn: parent
-                          text: cell.checked ? "X" : ""
+                          text: cell.checked ? "X" : cell.proposed ? "?" : ""
                           font.bold: true
-                          color: root.accent
+                          color: cell.proposed ? rowRoot.markColor : root.accent
                           font.family: root.fontFamily
                           font.pixelSize: Style.font.body
                         }
@@ -375,6 +431,50 @@ Item {
                     font.pixelSize: Style.font.caption
                     font.bold: true
                     wrapMode: Text.WordWrap
+                  }
+
+                  Column {
+                    visible: !!rowRoot.proposal
+                    width: parent.width
+                    spacing: Style.spacing.xxs
+
+                    Text {
+                      width: parent.width
+                      text: {
+                        var p = rowRoot.proposal
+                        if (!p) return ""
+                        var level = CompetencyGrids.COLUMNS[p.col]
+                        if (p.kind === "conflict") return "⚡ Désaccord : " + p.objection + "\nSi vous maintenez votre remarque : " + level + (p.justification ? " — " + p.justification : "")
+                        if (p.kind === "complement") return "🎙 Complément (même palier) : " + p.justification
+                        return "🎙 Proposition : " + level + (p.justification ? " — " + p.justification : "")
+                      }
+                      color: rowRoot.markColor
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.bodySmall
+                      wrapMode: Text.WordWrap
+                      textFormat: Text.PlainText
+                    }
+                    Row {
+                      spacing: Style.spacing.controlGap
+                      Button {
+                        text: rowRoot.conflict ? "Suivre ma remarque" : "Accepter"
+                        bordered: true
+                        enabled: !root.regenerating
+                        foreground: root.foreground
+                        accent: root.accent
+                        tooltipText: "Remplace le palier et la justification de ce critère"
+                        onClicked: root.proposalAccepted(rowRoot.index)
+                      }
+                      Button {
+                        text: "Garder"
+                        bordered: true
+                        enabled: !root.regenerating
+                        foreground: root.foreground
+                        accent: root.accent
+                        tooltipText: "Laisse ce critère tel qu'il est"
+                        onClicked: root.proposalDismissed(rowRoot.index)
+                      }
+                    }
                   }
 
                   // Agent's own reasoning for this cell — informational only,
@@ -438,6 +538,17 @@ Item {
               spacing: Style.spacing.xxs
 
               Text { text: "Appréciation"; color: Qt.darker(root.foreground, 1.4); font.family: root.fontFamily; font.pixelSize: Style.font.caption; font.bold: true }
+
+              Text {
+                visible: root.confrontation.staleAppreciation
+                width: parent.width
+                text: "⚠ La grille a changé depuis la rédaction de l'appréciation : pensez à la relire ou à la refaire."
+                color: root.proposalColor
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                wrapMode: Text.WordWrap
+              }
 
               Rectangle {
                 width: parent.width
@@ -515,6 +626,17 @@ Item {
               spacing: Style.spacing.xxs
 
               Text { text: "Exercice de correction"; color: Qt.darker(root.foreground, 1.4); font.family: root.fontFamily; font.pixelSize: Style.font.caption; font.bold: true }
+
+              Text {
+                visible: root.confrontation.staleBullets
+                width: parent.width
+                text: "⚠ La grille a changé depuis la rédaction de l'exercice : pensez à le relire ou à le régénérer."
+                color: root.proposalColor
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+                wrapMode: Text.WordWrap
+              }
 
               Text {
                 visible: root.bullets.length === 0

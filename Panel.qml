@@ -5537,7 +5537,6 @@ Item {
           || root.bulletinFocusOwner !== ""
           || correctionTitleField.activeFocus || correctionFolderField.activeFocus
           || evalTemplateSaveField.activeFocus
-          || methodeCritereField.activeFocus || contenuCritereField.activeFocus || langueCritereField.activeFocus
           || correctionComplementsField.activeFocus
           || evaluationIntituleField.activeFocus || evaluationAppreciationField.activeFocus
           || evaluationCommentDraftField.activeFocus

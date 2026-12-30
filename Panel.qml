@@ -1940,14 +1940,13 @@ Item {
     root._correctionRetryWait = false
     correctionRetryTimer.stop()
     root.correctionQueue = []
-    root.exerciseQueue = []
-    root.exerciseQueueTotal = 0
+    root.redactionQueue = []
   }
 
   function processCorrectionQueue() {
     if (root.correctionRunningStudentId !== "") return
     if (root.correctionPaused || root._correctionRetryWait) return
-    if (root.correctionQueue.length === 0) { root.processExerciseQueue(); return }
+    if (root.correctionQueue.length === 0) { root.processRedactionQueue(); return }
     var next = root.correctionQueue[0]
     root.correctionQueue = root.correctionQueue.slice(1)
     root.startCorrectionRun(next.classId, next.studentId, !!next.confront)
@@ -2061,13 +2060,21 @@ Item {
     var paused = false
     // Régénération seule (exercice / appréciation, pas de runDir) : ne JAMAIS
     // la remettre en file comme une correction complète (qui réécrirait la
-    // grille). La copie reste « corrigée » ; un exercice de la file de classe
-    // est simplement retenté à la reprise.
+    // grille). La copie reste « corrigée » ; un texte de la file de rédaction
+    // est retenté (2 fois en cas de surcharge, sinon à la reprise).
     if (ctx && !ctx.runDir) {
-      if (kind !== "" && root.exerciseQueueTotal > 0 && root.competencyRegenKind === "bullets") {
-        root.exerciseQueue = [ctx.studentId].concat(root.exerciseQueue)
-        if (kind === "overload") { root._correctionRetryWait = true; correctionRetryTimer.restart() }
-        else root.pauseCorrectionBatch("Quota Claude épuisé ou limite atteinte. « Reprendre » relancera les exercices restants.")
+      if (kind !== "" && ctx.redactionItem) {
+        var key = ctx.studentId + ":" + ctx.redactionItem.kind
+        var redactionTries = root._correctionRetries[key] || 0
+        root.redactionQueue = [ctx.redactionItem].concat(root.redactionQueue)
+        if (kind === "overload" && redactionTries < 2) {
+          root._correctionRetries[key] = redactionTries + 1
+          root._correctionRetryWait = true
+          correctionRetryTimer.restart()
+        } else {
+          root.pauseCorrectionBatch((kind === "quota" ? "Quota Claude épuisé ou limite atteinte." : "Claude est surchargé depuis plusieurs essais.")
+            + " « Reprendre » relancera les appréciations et exercices restants.")
+        }
       }
       root.setCorrectionStudentPatch(ctx.classId, ctx.studentId, { status: "done", error: String(message || "").slice(0, 500) })
       root._correctionRunContext = null
@@ -2140,49 +2147,126 @@ Item {
   // correction Gabriel stopped on purpose must not silently cascade into
   // the next one, which is exactly what bit him here (killing one process
   // by hand just let the next queued copy start automatically).
-  // ---- exercices de correction pour toute la classe (Gabriel, 2026-12-13)
-  // Pour les copies corrigées sans exercice (ex. corrigées avant que les
-  // exercices soient étendus à toutes les grilles) : une génération par
-  // copie, l'une après l'autre, APRÈS les éventuelles corrections en file.
+  // ---- appréciations + exercices en file (Gabriel, 2026-12-13, étendu le
+  // 2026-12-29 aux appréciations et à un bouton par copie). Un appel par
+  // texte, l'un après l'autre, APRÈS les éventuelles corrections en file.
   // Sans relire la copie : uniquement à partir de la grille remplie.
-  property var exerciseQueue: [] // [studentId, ...]
-  property int exerciseQueueTotal: 0
+  // RÈGLE : une copie « Vérifiée » est prête pour l'impression, la file n'y
+  // touche jamais (contrôlé à la mise en file ET au moment de lancer).
+  property var redactionQueue: [] // [{classId, evId, studentId, kind: "summary"|"bullets", maxChars, replace}, ...]
+  property string redactionSize: "300" // caractères max de l'appréciation, "0" = libre
+  property string redactionConfirmStudentId: "" // 2e clic attendu avant de remplacer
 
-  function exerciseMissingStudentIds() {
+  Timer {
+    id: redactionConfirmTimer
+    interval: 5000
+    onTriggered: root.redactionConfirmStudentId = ""
+  }
+
+  function redactionAllowed(ev, entry) {
+    if (!ev || !ev.gridId || ev.pipeline === "questionnaire") return false
+    if (entry.excluded || entry.reviewed || entry.status !== "done") return false
+    // Grille hybride : attendre que les critères de l'enseignant soient remplis.
+    var grid = CompetencyGrids.findGrid(ev.gridId)
+    return !!grid && (!grid.hybrid || CompetencyGrids.isGridComplete(grid, entry.competencyChecks))
+  }
+
+  function redactionMissingKinds(entry) {
+    var out = []
+    if (String(entry.appreciation || "").trim() === "") out.push("summary")
+    if ((entry.commentBullets || []).length === 0) out.push("bullets")
+    return out
+  }
+
+  function isRedactionQueued(studentId) {
+    var classId = root.currentCorrectionsClassId()
+    return root.redactionQueue.some(function(it) { return it.studentId === studentId && it.classId === classId })
+  }
+
+  // Copies (pas textes) encore à traiter, celle en cours comprise.
+  function redactionRemainingCopies() {
+    var seen = {}
+    root.redactionQueue.forEach(function(it) { seen[it.classId + "/" + it.studentId] = true })
+    var ctx = root._correctionRunContext
+    if (ctx && ctx.redactionItem) seen[ctx.classId + "/" + ctx.studentId] = true
+    return Object.keys(seen).length
+  }
+
+  function redactionMissingStudentIds() {
     var ev = root.activeEvaluation()
-    if (!ev || !ev.gridId || ev.pipeline === "questionnaire") return []
+    if (!ev) return []
     var out = []
     for (var sid in ev.students) {
-      var e = ev.students[sid]
-      if (!e.excluded && e.status === "done" && (e.commentBullets || []).length === 0) out.push(sid)
+      var e = CorrectionsStore.studentEntry(ev, sid)
+      if (root.redactionAllowed(ev, e) && root.redactionMissingKinds(e).length > 0) out.push(sid)
     }
     return out
   }
 
-  function startExerciseQueue() {
-    var ids = root.exerciseMissingStudentIds()
-    if (ids.length === 0) return
-    root.exerciseQueue = ids
-    root.exerciseQueueTotal = ids.length
+  function enqueueRedaction(studentIds, replace) {
+    var classId = root.currentCorrectionsClassId()
+    var ev = root.activeEvaluation()
+    if (!classId || !ev) return
+    var added = []
+    studentIds.forEach(function(sid) {
+      var e = CorrectionsStore.studentEntry(ev, sid)
+      if (!root.redactionAllowed(ev, e) || root.isRedactionQueued(sid)) return
+      var kinds = replace ? ["summary", "bullets"] : root.redactionMissingKinds(e)
+      kinds.forEach(function(kind) {
+        added.push({ classId: classId, evId: ev.id, studentId: sid, kind: kind, maxChars: parseInt(root.redactionSize, 10) || 0, replace: !!replace })
+      })
+    })
+    if (added.length === 0) return
+    root.redactionQueue = root.redactionQueue.concat(added)
     root.processCorrectionQueue()
   }
 
-  function cancelExerciseQueue() {
-    root.exerciseQueue = []
-    root.exerciseQueueTotal = 0
+  // Bouton d'une copie : ne rédige que ce qui manque ; si les deux textes
+  // existent déjà, un second clic est demandé avant de les remplacer.
+  function requestStudentRedaction(studentId) {
+    var ev = root.activeEvaluation()
+    if (!ev) return
+    var replace = root.redactionMissingKinds(CorrectionsStore.studentEntry(ev, studentId)).length === 0
+    if (replace && root.redactionConfirmStudentId !== studentId) {
+      root.redactionConfirmStudentId = studentId
+      redactionConfirmTimer.restart()
+      return
+    }
+    root.redactionConfirmStudentId = ""
+    root.enqueueRedaction([studentId], replace)
   }
 
-  function processExerciseQueue() {
-    if (root.exerciseQueue.length === 0) { root.exerciseQueueTotal = 0; return }
-    var sid = root.exerciseQueue[0]
-    root.exerciseQueue = root.exerciseQueue.slice(1)
-    root.requestRegenerateCommentBullets(sid, 0)
-    // Copie sautée (évaluation changée entre-temps…) : passer à la suivante.
-    if (root.correctionRunningStudentId === "") Qt.callLater(root.processExerciseQueue)
+  function cancelRedactionQueue() {
+    root.redactionQueue = []
+    if (root.correctionPaused && root.correctionQueue.length === 0) root.abandonPausedCorrectionBatch()
+  }
+
+  // Claude Code écrit parfois « limite atteinte » sur la sortie normale : sans
+  // cela, la file s'épuiserait en erreurs au lieu de se mettre en pause.
+  function redactionErrorText(err, out, fallback) {
+    var e = String(err || "").trim()
+    var o = String(out || "").trim()
+    if (root.classifyCorrectionError(e) === "" && o.length < 400 && root.classifyCorrectionError(o) !== "") return o
+    return (e || fallback).slice(0, 500)
+  }
+
+  function processRedactionQueue() {
+    while (root.redactionQueue.length > 0 && root.correctionRunningStudentId === "") {
+      var item = root.redactionQueue[0]
+      root.redactionQueue = root.redactionQueue.slice(1)
+      // Évaluation remplacée, copie vérifiée ou texte écrit entre-temps : passer.
+      var ev = CorrectionsStore.getEvaluation(root.corrections, item.classId)
+      if (!ev || ev.id !== item.evId) continue
+      var entry = CorrectionsStore.studentEntry(ev, item.studentId)
+      if (!root.redactionAllowed(ev, entry)) continue
+      if (!item.replace && root.redactionMissingKinds(entry).indexOf(item.kind) === -1) continue
+      if (item.kind === "summary") root.startCommentSummaryRun(item.classId, item.studentId, item.maxChars, item)
+      else root.startCommentBulletsRun(item.classId, item.studentId, 0, item)
+    }
   }
 
   function cancelCorrectionRun() {
-    root.cancelExerciseQueue()
+    root.cancelRedactionQueue()
     correctionMkdirProc.running = false
     correctionAnonymizeCopyProc.running = false
     competencyFillProc.running = false
@@ -2195,6 +2279,7 @@ Item {
     confrontationProc.running = false
     var ctx = root._correctionRunContext
     if (ctx && ctx.confront) root.setConfrontationError(ctx, "Confrontation annulée.")
+    else if (ctx && !ctx.runDir) root.setCorrectionStudentPatch(ctx.classId, ctx.studentId, { status: "done", error: "" })
     else if (ctx) root.setCorrectionStudentPatch(ctx.classId, ctx.studentId, { status: "error", error: "Correction annulée." })
     else root.releaseOrphanRunningCorrections()
     root._correctionRunContext = null
@@ -3343,7 +3428,7 @@ Item {
     stderr: StdioCollector { id: competencyBulletsErr; waitForEnd: true }
     onExited: function(exitCode) {
       if (exitCode !== 0) {
-        root.finalizeCorrectionError((competencyBulletsErr.text || "Échec de la génération des commentaires.").slice(0, 500))
+        root.finalizeCorrectionError(root.redactionErrorText(competencyBulletsErr.text, competencyBulletsOut.text, "Échec de la génération des exercices."))
         return
       }
       var parsed = CommentGuidePromptBuilder.parseBullets(competencyBulletsOut.text || "", root._competencyMaxBullets, root.exerciseCategoriesFor(root._competencyGrid))
@@ -3721,17 +3806,23 @@ Item {
   // most in total, least successful criteria first; maxBullets is kept only
   // as an optional override of that ceiling.
   function requestRegenerateCommentBullets(studentId, maxBullets) {
+    root.startCommentBulletsRun(root.currentCorrectionsClassId(), studentId, maxBullets, null)
+  }
+
+  // item : l'élément de redactionQueue à l'origine du lancement, ou null
+  // depuis « Détails ». La classe est explicite : la file peut survivre à un
+  // changement de classe affichée.
+  function startCommentBulletsRun(classId, studentId, maxBullets, item) {
     if (root.correctionRunningStudentId !== "") return
-    root.competencyRegenKind = "bullets"
-    var classId = root.currentCorrectionsClassId()
-    var ev = root.activeEvaluation()
+    var ev = CorrectionsStore.getEvaluation(root.corrections, classId)
     if (!classId || !ev || !ev.gridId || !studentId) return
     var grid = CompetencyGrids.findGrid(ev.gridId)
     if (!grid) return
+    root.competencyRegenKind = "bullets"
     var entry = CorrectionsStore.studentEntry(ev, studentId)
     root.correctionRunningStudentId = studentId
     root.setCorrectionStudentPatch(classId, studentId, { status: "running", error: "" })
-    root._correctionRunContext = { classId: classId, studentId: studentId }
+    root._correctionRunContext = { classId: classId, studentId: studentId, redactionItem: item || null }
     root._competencyGrid = grid
     root._competencyChecks = entry.competencyChecks
     root._competencyJustifications = entry.competencyJustifications
@@ -3748,9 +3839,12 @@ Item {
   // comments AS THEY NOW STAND (palier + justification, after Gabriel has
   // settled the ⚠ doubts) — no copy re-read, grid/note/exercices untouched.
   function requestRegenerateCommentSummary(studentId, maxChars) {
+    root.startCommentSummaryRun(root.currentCorrectionsClassId(), studentId, maxChars, null)
+  }
+
+  function startCommentSummaryRun(classId, studentId, maxChars, item) {
     if (root.correctionRunningStudentId !== "") return
-    var classId = root.currentCorrectionsClassId()
-    var ev = root.activeEvaluation()
+    var ev = CorrectionsStore.getEvaluation(root.corrections, classId)
     if (!classId || !ev || !ev.gridId || !studentId) return
     var grid = CompetencyGrids.findGrid(ev.gridId)
     if (!grid) return
@@ -3758,7 +3852,7 @@ Item {
     var entry = CorrectionsStore.studentEntry(ev, studentId)
     root.correctionRunningStudentId = studentId
     root.setCorrectionStudentPatch(classId, studentId, { status: "running", error: "" })
-    root._correctionRunContext = { classId: classId, studentId: studentId }
+    root._correctionRunContext = { classId: classId, studentId: studentId, redactionItem: item || null }
     root._competencyGrid = grid
     var prompt = CommentGuidePromptBuilder.buildSummaryPrompt({
       gridName: grid.name, rows: grid.rows,
@@ -3779,7 +3873,7 @@ Item {
       if (!ctx) return
       var text = CommentGuidePromptBuilder.parseSummaryOutput(competencySummaryOut.text)
       if (exitCode !== 0 || text === "") {
-        root.finalizeCorrectionError((competencySummaryErr.text || "Échec de la génération de l'appréciation.").slice(0, 500))
+        root.finalizeCorrectionError(root.redactionErrorText(competencySummaryErr.text, competencySummaryOut.text, "Échec de la génération de l'appréciation."))
         return
       }
       root.clearConfrontationStale(ctx.classId, ctx.studentId, "staleAppreciation")
@@ -7428,7 +7522,7 @@ Item {
                     Row {
                       spacing: Style.spacing.controlGap
                       Button {
-                        text: "▶ Reprendre (" + root.correctionQueue.length + " restante" + (root.correctionQueue.length > 1 ? "s" : "") + ")"
+                        text: "▶ Reprendre (" + (root.correctionQueue.length + root.redactionRemainingCopies()) + " restante" + (root.correctionQueue.length + root.redactionRemainingCopies() > 1 ? "s" : "") + ")"
                         bordered: true
                         foreground: root.foreground
                         accent: root.accent
@@ -7468,6 +7562,44 @@ Item {
                     }
                   }
 
+                  // Appréciations + exercices de toute la classe (Gabriel,
+                  // 2026-12-29). La longueur vaut aussi pour le bouton de
+                  // chaque copie.
+                  Row {
+                    visible: root.evaluationIsCompetency()
+                    spacing: Style.spacing.controlGap
+
+                    Button {
+                      readonly property int remaining: root.redactionRemainingCopies()
+                      readonly property int missing: root.redactionMissingStudentIds().length
+                      text: remaining > 0
+                        ? ("⏹ Rédaction : " + remaining + (remaining > 1 ? " copies restantes" : " copie restante") + " — arrêter")
+                        : missing > 0 ? ("✨ Rédiger appréciations + exercices (" + missing + (missing > 1 ? " copies)" : " copie)"))
+                        : "✨ Appréciations + exercices : rien à rédiger"
+                      bordered: true
+                      enabled: remaining > 0 || missing > 0
+                      foreground: root.foreground
+                      accent: root.accent
+                      tooltipText: remaining > 0 ? "Le texte en cours de rédaction se termine, les suivants sont abandonnés"
+                        : "Écrit ce qui manque dans chaque copie corrigée, d'après la grille telle qu'elle est maintenant. Ne remplace aucun texte et ne touche pas aux copies vérifiées."
+                      onClicked: remaining > 0 ? root.cancelRedactionQueue() : root.enqueueRedaction(root.redactionMissingStudentIds(), false)
+                    }
+                    Dropdown {
+                      options: [
+                        { value: "150", label: "Bref (150 car.)" },
+                        { value: "300", label: "Moyen (300 car.)" },
+                        { value: "500", label: "Long (500 car.)" },
+                        { value: "0", label: "Libre" }
+                      ]
+                      value: root.redactionSize
+                      foreground: root.foreground
+                      background: root.background
+                      accent: root.accent
+                      fontFamily: root.fontFamily
+                      onChanged: function(value) { root.redactionSize = value }
+                    }
+                  }
+
                   // Exports de classe, évaluations par grille de compétences
                   // (Gabriel, 2026-10-21).
                   Row {
@@ -7480,18 +7612,6 @@ Item {
                       foreground: root.foreground
                       accent: root.accent
                       onClicked: root.exportCompetencyCsv()
-                    }
-                    Button {
-                      readonly property int missing: root.exerciseMissingStudentIds().length
-                      visible: root.exerciseQueueTotal > 0 || missing > 0
-                      text: root.exerciseQueueTotal > 0
-                        ? ("⏹ Exercices : " + (root.exerciseQueueTotal - root.exerciseQueue.length) + "/" + root.exerciseQueueTotal + " — arrêter")
-                        : ("📝 Générer les exercices de correction (" + missing + " copie" + (missing > 1 ? "s" : "") + ")")
-                      bordered: true
-                      foreground: root.foreground
-                      accent: root.accent
-                      tooltipText: "Pour chaque copie corrigée qui n'a pas encore d'exercice : 5 tâches au plus, tirées de la grille telle qu'elle est maintenant, sans relire la copie"
-                      onClicked: root.exerciseQueueTotal > 0 ? root.cancelExerciseQueue() : root.startExerciseQueue()
                     }
                     Button {
                       text: "📑 Exporter toutes les grilles corrigées (.pdf)"
@@ -7569,14 +7689,26 @@ Item {
                         Text {
                           width: parent.width
                           text: correctionRow.entry.excluded ? "Retiré(e) de la correction."
-                            : correctionRow.entry.status === "running" ? (root.competencyRegenKind === "confront" ? "Confrontation avec vos remarques…" : "Correction en cours…")
+                            : correctionRow.entry.status === "running" ? (root.competencyRegenKind === "confront" ? "Confrontation avec vos remarques…" : root.competencyRegenKind === "summary" ? "Rédaction de l'appréciation…" : root.competencyRegenKind === "bullets" ? "Rédaction des exercices…" : "Correction en cours…")
                             : correctionRow.entry.status === "error" ? ("Échec : " + correctionRow.entry.error)
                             : (correctionRow.usesQuestionnaire && correctionRow.entry.status === "done") ? root.questionnaireTallyLabel(correctionRow.modelData.id)
-                            : (correctionRow.usesBullets && correctionRow.entry.status === "done") ? (correctionRow.entry.commentBullets.length > 0 ? (correctionRow.entry.commentBullets.length + " tâche(s) d'exercice de correction — voir « Détails ».") : "Corrigée — voir « Détails ».")
+                            : (correctionRow.usesBullets && correctionRow.entry.status === "done") ? (correctionRow.entry.commentBullets.length > 0 ? (correctionRow.entry.commentBullets.length + " tâche(s) d'exercice de correction" + (correctionRow.entry.appreciation !== "" ? " et appréciation" : ", sans appréciation") + " — voir « Détails ».") : (correctionRow.entry.appreciation !== "" ? "Corrigée, avec appréciation — voir « Détails »." : "Corrigée — voir « Détails »."))
                             : correctionRow.entry.appreciation !== "" ? correctionRow.entry.appreciation
                             : correctionRow.entry.copyPath !== "" ? "Copie rattachée, pas encore corrigée."
                             : "Copie non rattachée."
                           color: correctionRow.entry.excluded ? Qt.darker(root.foreground, 1.4) : correctionRow.statusColor
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.bodySmall
+                          wrapMode: Text.WordWrap
+                          textFormat: Text.PlainText
+                        }
+
+                        // Appréciation ou exercices non aboutis : la correction, elle, reste faite.
+                        Text {
+                          visible: !correctionRow.entry.excluded && correctionRow.entry.status === "done" && correctionRow.entry.error !== ""
+                          width: parent.width
+                          text: "⚠ Rédaction non aboutie : " + correctionRow.entry.error
+                          color: Color.urgent
                           font.family: root.fontFamily
                           font.pixelSize: Style.font.bodySmall
                           wrapMode: Text.WordWrap
@@ -7742,6 +7874,23 @@ Item {
                             foreground: root.foreground
                             accent: root.accent
                             onClicked: root.openCompetencyGridPopover(correctionRow.modelData.id)
+                          }
+                          // Absent d'une copie vérifiée : elle est prête pour l'impression.
+                          Button {
+                            readonly property bool waiting: root.isRedactionQueued(correctionRow.modelData.id)
+                            readonly property bool complete: root.redactionMissingKinds(correctionRow.entry).length === 0
+                            visible: waiting || root.redactionAllowed(root.activeEvaluation(), correctionRow.entry)
+                            text: waiting ? "⏳ Rédaction en attente"
+                              : root.redactionConfirmStudentId === correctionRow.modelData.id ? "⚠ Remplacer les deux textes ? Cliquer pour confirmer"
+                              : complete ? "🔁 Refaire appréciation + exercices"
+                              : "✨ Appréciation + exercices"
+                            tooltipText: complete ? "Remplace l'appréciation et les exercices, d'après la grille telle qu'elle est maintenant"
+                              : "Écrit l'appréciation et les exercices s'ils manquent, d'après la grille telle qu'elle est maintenant"
+                            bordered: true
+                            enabled: !waiting
+                            foreground: root.foreground
+                            accent: root.accent
+                            onClicked: root.requestStudentRedaction(correctionRow.modelData.id)
                           }
                           Button {
                             visible: !correctionRow.entry.excluded && correctionRow.usesQuestionnaire

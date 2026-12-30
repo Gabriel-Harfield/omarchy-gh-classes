@@ -3372,7 +3372,7 @@ Item {
     var studentEntry = CorrectionsStore.studentEntry(ev, ctx.studentId)
     var prompt = CompetencyPromptBuilder.buildFillGridPrompt({
       guided: !!grid.bullets, hybrid: !!grid.hybrid, extractPlan: !!(grid.hybrid || grid.hasPlan), tiersTemps: !!studentEntry.tiersTempsAmenage,
-      planKind: grid.planKind || "", exercises: grid.exercises || [],
+      planKind: grid.planKind || "", exercises: grid.exercises || [], webCheck: !!grid.webCheck,
       copyPath: ctx.anonymizedCopyPath,
       writingMode: writingMode,
       sujetPath: ev.sujetPath, corrigePath: ev.corrigePath,
@@ -3384,7 +3384,9 @@ Item {
       // Hybrid grid: the agent only sees (and is told about) its own rows.
       rows: grid.hybrid ? grid.rows.filter(function(r) { return r.owner !== "teacher" }) : grid.rows
     })
-    competencyFillProc.command = ClaudeRunner.buildCheckCommand(prompt, root.correctionRunAgentOpts())
+    var fillOpts = root.correctionRunAgentOpts()
+    if (grid.webCheck) fillOpts = Object.assign({}, fillOpts, { web: true })
+    competencyFillProc.command = ClaudeRunner.buildCheckCommand(prompt, fillOpts)
     competencyFillProc.running = false
     competencyFillProc.running = true
   }

@@ -2178,6 +2178,22 @@ Item {
     return out
   }
 
+  function redactionStaleKinds(entry) {
+    var out = []
+    if (CorrectionsStore.isAppreciationStale(entry)) out.push("summary")
+    if (CorrectionsStore.areBulletsStale(entry)) out.push("bullets")
+    return out
+  }
+
+  // « Garder tel quel » : le texte est jugé bon malgré le changement de grille.
+  function keepStaleText(studentId, kind) {
+    var ev = root.activeEvaluation()
+    if (!ev || !studentId) return
+    var patch = {}
+    patch[kind === "summary" ? "appreciationBase" : "bulletsBase"] = CorrectionsStore.gridFingerprint(CorrectionsStore.studentEntry(ev, studentId))
+    root.setCorrectionStudentPatch(root.currentCorrectionsClassId(), studentId, patch)
+  }
+
   function isRedactionQueued(studentId) {
     var classId = root.currentCorrectionsClassId()
     return root.redactionQueue.some(function(it) { return it.studentId === studentId && it.classId === classId })
@@ -2211,9 +2227,13 @@ Item {
     studentIds.forEach(function(sid) {
       var e = CorrectionsStore.studentEntry(ev, sid)
       if (!root.redactionAllowed(ev, e) || root.isRedactionQueued(sid)) return
-      var kinds = replace ? ["summary", "bullets"] : root.redactionMissingKinds(e)
+      // Bouton de classe : seulement ce qui manque. Bouton d'une copie : ce qui
+      // manque et ce qui est dépassé, ou les deux textes s'ils sont à jour.
+      var missing = root.redactionMissingKinds(e)
+      var kinds = replace ? missing.concat(root.redactionStaleKinds(e)) : missing
+      if (kinds.length === 0 && replace) kinds = ["summary", "bullets"]
       kinds.forEach(function(kind) {
-        added.push({ classId: classId, evId: ev.id, studentId: sid, kind: kind, maxChars: parseInt(root.redactionSize, 10) || 0, replace: !!replace })
+        added.push({ classId: classId, evId: ev.id, studentId: sid, kind: kind, maxChars: parseInt(root.redactionSize, 10) || 0, replace: missing.indexOf(kind) === -1 })
       })
     })
     if (added.length === 0) return
@@ -2221,12 +2241,13 @@ Item {
     root.processCorrectionQueue()
   }
 
-  // Bouton d'une copie : ne rédige que ce qui manque ; si les deux textes
-  // existent déjà, un second clic est demandé avant de les remplacer.
+  // Bouton d'une copie : rédige ce qui manque et refait ce qui est dépassé (ou
+  // les deux textes s'ils sont à jour). Second clic demandé avant de remplacer.
   function requestStudentRedaction(studentId) {
     var ev = root.activeEvaluation()
     if (!ev) return
-    var replace = root.redactionMissingKinds(CorrectionsStore.studentEntry(ev, studentId)).length === 0
+    var entry = CorrectionsStore.studentEntry(ev, studentId)
+    var replace = root.redactionMissingKinds(entry).length === 0 || root.redactionStaleKinds(entry).length > 0
     if (replace && root.redactionConfirmStudentId !== studentId) {
       root.redactionConfirmStudentId = studentId
       redactionConfirmTimer.restart()
@@ -3488,11 +3509,11 @@ Item {
   function finalizeCompetencyAppreciationOnly(keepAppreciation) {
     var ctx = root._correctionRunContext
     if (!ctx) return
-    root.clearConfrontationStale(ctx.classId, ctx.studentId, "staleBullets")
     root.setCorrectionStudentPatch(ctx.classId, ctx.studentId, {
       status: "done",
       appreciation: keepAppreciation ? undefined : root._competencyAppreciation,
       commentBullets: root._competencyBullets !== null ? root._competencyBullets : undefined,
+      bulletsBase: root._competencyBullets !== null ? ctx.gridBase : undefined,
       addendum: ""
     })
     root._correctionRunContext = null
@@ -3686,16 +3707,6 @@ Item {
     })
   }
 
-  function clearConfrontationStale(classId, studentId, field) {
-    var ev = CorrectionsStore.getEvaluation(root.corrections, classId)
-    if (!ev) return
-    var entry = CorrectionsStore.studentEntry(ev, studentId)
-    if (!entry.confrontation[field]) return
-    var patch = {}
-    patch[field] = false
-    root.setCorrectionStudentPatch(classId, studentId, { confrontation: CorrectionsStore.confrontationWith(entry.confrontation, patch) })
-  }
-
   // « Accepter » / « Suivre ma remarque » : palier ET justification changent,
   // puisque l'appréciation et l'exercice sont rédigés à partir des deux.
   function acceptConfrontationRow(rowIndex) {
@@ -3715,8 +3726,6 @@ Item {
     var doubts = {}
     for (var d in entry.competencyDoubts) if (d !== key) doubts[d] = true
     var conf = CorrectionsStore.confrontationWithoutRow(entry.confrontation, rowIndex)
-    if (entry.appreciation !== "") conf.staleAppreciation = true
-    if (entry.commentBullets.length > 0) conf.staleBullets = true
     root.setCorrectionStudentPatch(classId, studentId, {
       competencyChecks: checks, competencyJustifications: justifications, competencyDoubts: doubts, confrontation: conf
     })
@@ -3773,7 +3782,6 @@ Item {
   function saveCompetencyAppreciation(studentId, text) {
     var classId = root.currentCorrectionsClassId()
     if (!classId || !studentId) return
-    root.clearConfrontationStale(classId, studentId, "staleAppreciation")
     root.setCorrectionStudentPatch(classId, studentId, { appreciation: String(text || "").trim() })
   }
 
@@ -3822,7 +3830,7 @@ Item {
     var entry = CorrectionsStore.studentEntry(ev, studentId)
     root.correctionRunningStudentId = studentId
     root.setCorrectionStudentPatch(classId, studentId, { status: "running", error: "" })
-    root._correctionRunContext = { classId: classId, studentId: studentId, redactionItem: item || null }
+    root._correctionRunContext = { classId: classId, studentId: studentId, redactionItem: item || null, gridBase: CorrectionsStore.gridFingerprint(entry) }
     root._competencyGrid = grid
     root._competencyChecks = entry.competencyChecks
     root._competencyJustifications = entry.competencyJustifications
@@ -3852,7 +3860,7 @@ Item {
     var entry = CorrectionsStore.studentEntry(ev, studentId)
     root.correctionRunningStudentId = studentId
     root.setCorrectionStudentPatch(classId, studentId, { status: "running", error: "" })
-    root._correctionRunContext = { classId: classId, studentId: studentId, redactionItem: item || null }
+    root._correctionRunContext = { classId: classId, studentId: studentId, redactionItem: item || null, gridBase: CorrectionsStore.gridFingerprint(entry) }
     root._competencyGrid = grid
     var prompt = CommentGuidePromptBuilder.buildSummaryPrompt({
       gridName: grid.name, rows: grid.rows,
@@ -3876,8 +3884,7 @@ Item {
         root.finalizeCorrectionError(root.redactionErrorText(competencySummaryErr.text, competencySummaryOut.text, "Échec de la génération de l'appréciation."))
         return
       }
-      root.clearConfrontationStale(ctx.classId, ctx.studentId, "staleAppreciation")
-      root.setCorrectionStudentPatch(ctx.classId, ctx.studentId, { status: "done", appreciation: text, error: "" })
+      root.setCorrectionStudentPatch(ctx.classId, ctx.studentId, { status: "done", appreciation: text, appreciationBase: ctx.gridBase, error: "" })
       root._correctionRunContext = null
       root._competencyGrid = null
       root.correctionRunningStudentId = ""
@@ -7703,6 +7710,21 @@ Item {
                           textFormat: Text.PlainText
                         }
 
+                        // Grille modifiée depuis la rédaction : affiché aussi sur une
+                        // copie vérifiée, juste avant l'impression.
+                        readonly property var staleKinds: root.redactionStaleKinds(entry)
+                        Text {
+                          visible: !correctionRow.entry.excluded && correctionRow.staleKinds.length > 0
+                          width: parent.width
+                          text: "🔴 La grille a changé depuis la rédaction : " + (correctionRow.staleKinds.length === 2 ? "appréciation et exercices à refaire."
+                            : correctionRow.staleKinds[0] === "summary" ? "appréciation à refaire." : "exercices à refaire.")
+                          color: Color.urgent
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.bodySmall
+                          font.bold: true
+                          wrapMode: Text.WordWrap
+                        }
+
                         // Appréciation ou exercices non aboutis : la correction, elle, reste faite.
                         Text {
                           visible: !correctionRow.entry.excluded && correctionRow.entry.status === "done" && correctionRow.entry.error !== ""
@@ -7878,13 +7900,13 @@ Item {
                           // Absent d'une copie vérifiée : elle est prête pour l'impression.
                           Button {
                             readonly property bool waiting: root.isRedactionQueued(correctionRow.modelData.id)
-                            readonly property bool complete: root.redactionMissingKinds(correctionRow.entry).length === 0
+                            readonly property bool complete: root.redactionMissingKinds(correctionRow.entry).length === 0 || correctionRow.staleKinds.length > 0
                             visible: waiting || root.redactionAllowed(root.activeEvaluation(), correctionRow.entry)
                             text: waiting ? "⏳ Rédaction en attente"
-                              : root.redactionConfirmStudentId === correctionRow.modelData.id ? "⚠ Remplacer les deux textes ? Cliquer pour confirmer"
+                              : root.redactionConfirmStudentId === correctionRow.modelData.id ? "⚠ Remplacer le texte actuel ? Cliquer pour confirmer"
                               : complete ? "🔁 Refaire appréciation + exercices"
                               : "✨ Appréciation + exercices"
-                            tooltipText: complete ? "Remplace l'appréciation et les exercices, d'après la grille telle qu'elle est maintenant"
+                            tooltipText: complete ? "Refait ce qui est signalé en rouge (ou les deux textes s'ils sont à jour), d'après la grille telle qu'elle est maintenant"
                               : "Écrit l'appréciation et les exercices s'ils manquent, d'après la grille telle qu'elle est maintenant"
                             bordered: true
                             enabled: !waiting
@@ -9126,6 +9148,9 @@ Item {
         onBulletEdited: function(id, text) { root.editCommentBullet(root.competencyGridPopoverStudentId, id, text) }
         onBankInsertRequested: root.openCorrectionCommentBank()
         onPdfFlagChanged: function(field, value) { root.setCommentPdfFlag(root.competencyGridPopoverStudentId, field, value) }
+        appreciationStale: CorrectionsStore.isAppreciationStale(root.competencyGridPopoverEntry())
+        bulletsStale: CorrectionsStore.areBulletsStale(root.competencyGridPopoverEntry())
+        onStaleTextKept: function(kind) { root.keepStaleText(root.competencyGridPopoverStudentId, kind) }
         onSummaryRegenerateRequested: function(maxChars) { root.requestRegenerateCommentSummary(root.competencyGridPopoverStudentId, maxChars) }
         onBulletsRegenerateRequested: function(cap) { root.requestRegenerateCommentBullets(root.competencyGridPopoverStudentId, cap) }
         onResetNoteOverrideRequested: root.resetCompetencyNoteOverride(root.competencyGridPopoverStudentId)

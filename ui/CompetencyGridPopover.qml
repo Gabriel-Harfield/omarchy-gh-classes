@@ -22,7 +22,7 @@ Item {
   property var doubts: ({}) // { "<rowIndex>": true } — agent hesitated, Gabriel to decide
   // Propositions tirées des remarques de Gabriel (2026-12-15), voir
   // CorrectionsStore.emptyConfrontation().
-  property var confrontation: ({ done: false, error: "", proposals: {}, unmatched: [], staleAppreciation: false, staleBullets: false })
+  property var confrontation: ({ done: false, error: "", proposals: {}, unmatched: [] })
   readonly property color proposalColor: "#e08a2e"
   function proposalOf(rowIndex) { return root.confrontation.proposals[String(rowIndex)] || null }
   readonly property string confrontationSummary: {
@@ -121,6 +121,10 @@ Item {
   signal bulletEdited(string id, string text)
   signal bankInsertRequested()
   signal summaryRegenerateRequested(int maxChars)
+  // La grille a changé depuis que ce texte a été rédigé (signal rouge).
+  property bool appreciationStale: false
+  property bool bulletsStale: false
+  signal staleTextKept(string kind) // "summary" | "bullets"
   signal bulletsRegenerateRequested(int cap)
   // Popover-local zoom (the panel-wide one does not reach popovers).
   property real zoom: 1.0
@@ -539,24 +543,34 @@ Item {
 
               Text { text: "Appréciation"; color: Qt.darker(root.foreground, 1.4); font.family: root.fontFamily; font.pixelSize: Style.font.caption; font.bold: true }
 
-              Text {
-                visible: root.confrontation.staleAppreciation
-                width: parent.width
-                text: "⚠ La grille a changé depuis la rédaction de l'appréciation : pensez à la relire ou à la refaire."
-                color: root.proposalColor
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
-                wrapMode: Text.WordWrap
+              Row {
+                visible: root.appreciationStale
+                spacing: Style.spacing.controlGap
+                Text {
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: "🔴 La grille a changé depuis cette appréciation : à refaire."
+                  color: Color.urgent
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.bodySmall
+                  font.bold: true
+                }
+                Button {
+                  text: "✔ Garder tel quel"
+                  bordered: true
+                  foreground: root.foreground
+                  accent: root.accent
+                  tooltipText: "Le texte convient malgré le changement : retire le signal rouge"
+                  onClicked: root.staleTextKept("summary")
+                }
               }
 
               Rectangle {
                 width: parent.width
                 height: Style.space(110)
                 radius: Style.cornerRadius
-                color: Style.normalFillFor(root.foreground, root.accent)
-                border.color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.3)
-                border.width: 1
+                color: root.appreciationStale ? Qt.rgba(Color.urgent.r, Color.urgent.g, Color.urgent.b, 0.18) : Style.normalFillFor(root.foreground, root.accent)
+                border.color: root.appreciationStale ? Color.urgent : Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.3)
+                border.width: root.appreciationStale ? 2 : 1
                 ScrollView {
                   anchors.fill: parent
                   anchors.margins: Style.space(6)
@@ -627,15 +641,25 @@ Item {
 
               Text { text: "Exercice de correction"; color: Qt.darker(root.foreground, 1.4); font.family: root.fontFamily; font.pixelSize: Style.font.caption; font.bold: true }
 
-              Text {
-                visible: root.confrontation.staleBullets
-                width: parent.width
-                text: "⚠ La grille a changé depuis la rédaction de l'exercice : pensez à le relire ou à le régénérer."
-                color: root.proposalColor
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
-                wrapMode: Text.WordWrap
+              Row {
+                visible: root.bulletsStale
+                spacing: Style.spacing.controlGap
+                Text {
+                  anchors.verticalCenter: parent.verticalCenter
+                  text: "🔴 La grille a changé depuis ces exercices : à refaire."
+                  color: Color.urgent
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.bodySmall
+                  font.bold: true
+                }
+                Button {
+                  text: "✔ Garder tel quel"
+                  bordered: true
+                  foreground: root.foreground
+                  accent: root.accent
+                  tooltipText: "Le texte convient malgré le changement : retire le signal rouge"
+                  onClicked: root.staleTextKept("bullets")
+                }
               }
 
               Text {
@@ -647,86 +671,106 @@ Item {
                 font.pixelSize: Style.font.bodySmall
               }
 
-              Repeater {
-                model: root.bullets
-                delegate: Row {
-                  id: bulletRow
-                  required property var modelData
-                  width: parent ? parent.width - Style.space(14) : 0  // marge pour la barre de défilement
-                  spacing: Style.spacing.sm
+              // Cadre rouge quand les exercices sont dépassés.
+              Rectangle {
+                visible: root.bullets.length > 0
+                width: parent.width
+                height: bulletList.implicitHeight + (root.bulletsStale ? Style.space(12) : 0)
+                radius: Style.cornerRadius
+                color: root.bulletsStale ? Qt.rgba(Color.urgent.r, Color.urgent.g, Color.urgent.b, 0.18) : "transparent"
+                border.color: Color.urgent
+                border.width: root.bulletsStale ? 2 : 0
 
-                  // Per-copy edit (Gabriel, 2026-10-27): rewords this task for
-                  // THIS copy only — the bank entry it came from is untouched.
-                  property bool editing: false
+                Column {
+                  id: bulletList
+                  anchors.left: parent.left
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  anchors.leftMargin: root.bulletsStale ? Style.space(6) : 0
+                  spacing: Style.spacing.xxs
 
-                  Text {
-                    visible: !bulletRow.editing
-                    width: parent.width - bulletButtons.width - parent.spacing
-                    text: "☐ " + bulletRow.modelData.text
-                    color: root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.body
-                    textFormat: Text.PlainText
-                    wrapMode: Text.WordWrap
-                  }
+                  Repeater {
+                    model: root.bullets
+                    delegate: Row {
+                      id: bulletRow
+                      required property var modelData
+                      width: parent ? parent.width - Style.space(14) : 0  // marge pour la barre de défilement
+                      spacing: Style.spacing.sm
 
-                  TextField {
-                    id: bulletEditField
-                    visible: bulletRow.editing
-                    width: parent.width - bulletButtons.width - parent.spacing
-                    foreground: root.foreground
-                    accent: root.accent
-                    Keys.onReturnPressed: { root.bulletEdited(bulletRow.modelData.id, text); bulletRow.editing = false }
-                    Keys.onEnterPressed: { root.bulletEdited(bulletRow.modelData.id, text); bulletRow.editing = false }
-                    Keys.onEscapePressed: bulletRow.editing = false
-                  }
+                      // Per-copy edit (Gabriel, 2026-10-27): rewords this task for
+                      // THIS copy only — the bank entry it came from is untouched.
+                      property bool editing: false
 
-                  Row {
-                    id: bulletButtons
-                    spacing: Style.spacing.xs
+                      Text {
+                        visible: !bulletRow.editing
+                        width: parent.width - bulletButtons.width - parent.spacing
+                        text: "☐ " + bulletRow.modelData.text
+                        color: root.foreground
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.body
+                        textFormat: Text.PlainText
+                        wrapMode: Text.WordWrap
+                      }
 
-                    Button {
-                      visible: !bulletRow.editing
-                      text: "✏ Modifier"
-                      bordered: true
-                      foreground: root.foreground
-                      accent: root.accent
-                      tooltipText: "Reformule cette tâche pour cette copie uniquement (la banque n'est pas modifiée)"
-                      onClicked: { bulletEditField.text = bulletRow.modelData.text; bulletRow.editing = true; bulletEditField.forceActiveFocus() }
-                    }
-                    Button {
-                      visible: bulletRow.editing
-                      text: "✔ Valider"
-                      bordered: true
-                      foreground: root.foreground
-                      accent: root.accent
-                      onClicked: { root.bulletEdited(bulletRow.modelData.id, bulletEditField.text); bulletRow.editing = false }
-                    }
-                    Button {
-                      visible: bulletRow.editing
-                      text: "Annuler"
-                      bordered: true
-                      foreground: root.foreground
-                      accent: root.accent
-                      onClicked: bulletRow.editing = false
-                    }
-                    Button {
-                      visible: !bulletRow.editing
-                      text: "✕"
-                      bordered: true
-                      foreground: Color.urgent
-                      accent: Color.urgent
-                      tooltipText: "Supprime cette tâche (une confirmation sera demandée)"
-                      onClicked: root.pendingRemoveBulletId = bulletRow.modelData.id
-                    }
-                    Button {
-                      visible: bulletRow.modelData.isNew
-                      text: "＋ Banque"
-                      bordered: true
-                      foreground: root.foreground
-                      accent: root.accent
-                      tooltipText: "Enregistre ce commentaire dans la banque pour le réutiliser plus tard"
-                      onClicked: root.bulletBanked(bulletRow.modelData.id)
+                      TextField {
+                        id: bulletEditField
+                        visible: bulletRow.editing
+                        width: parent.width - bulletButtons.width - parent.spacing
+                        foreground: root.foreground
+                        accent: root.accent
+                        Keys.onReturnPressed: { root.bulletEdited(bulletRow.modelData.id, text); bulletRow.editing = false }
+                        Keys.onEnterPressed: { root.bulletEdited(bulletRow.modelData.id, text); bulletRow.editing = false }
+                        Keys.onEscapePressed: bulletRow.editing = false
+                      }
+
+                      Row {
+                        id: bulletButtons
+                        spacing: Style.spacing.xs
+
+                        Button {
+                          visible: !bulletRow.editing
+                          text: "✏ Modifier"
+                          bordered: true
+                          foreground: root.foreground
+                          accent: root.accent
+                          tooltipText: "Reformule cette tâche pour cette copie uniquement (la banque n'est pas modifiée)"
+                          onClicked: { bulletEditField.text = bulletRow.modelData.text; bulletRow.editing = true; bulletEditField.forceActiveFocus() }
+                        }
+                        Button {
+                          visible: bulletRow.editing
+                          text: "✔ Valider"
+                          bordered: true
+                          foreground: root.foreground
+                          accent: root.accent
+                          onClicked: { root.bulletEdited(bulletRow.modelData.id, bulletEditField.text); bulletRow.editing = false }
+                        }
+                        Button {
+                          visible: bulletRow.editing
+                          text: "Annuler"
+                          bordered: true
+                          foreground: root.foreground
+                          accent: root.accent
+                          onClicked: bulletRow.editing = false
+                        }
+                        Button {
+                          visible: !bulletRow.editing
+                          text: "✕"
+                          bordered: true
+                          foreground: Color.urgent
+                          accent: Color.urgent
+                          tooltipText: "Supprime cette tâche (une confirmation sera demandée)"
+                          onClicked: root.pendingRemoveBulletId = bulletRow.modelData.id
+                        }
+                        Button {
+                          visible: bulletRow.modelData.isNew
+                          text: "＋ Banque"
+                          bordered: true
+                          foreground: root.foreground
+                          accent: root.accent
+                          tooltipText: "Enregistre ce commentaire dans la banque pour le réutiliser plus tard"
+                          onClicked: root.bulletBanked(bulletRow.modelData.id)
+                        }
+                      }
                     }
                   }
                 }

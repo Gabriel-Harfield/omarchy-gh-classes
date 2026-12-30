@@ -48,6 +48,8 @@ Item {
   // gone, computeWeightedNote() produces one number directly.
   property string note: ""
   property string liveNote: ""
+  // Per-exercise points, shown above the automatic note ("" for most grids).
+  property string subtotals: ""
   property bool hasNoteOverride: false
   property string copyPath: ""
   property bool regenerating: false
@@ -840,6 +842,16 @@ Item {
               // Gabriel can see at a glance what la grille + les points
               // donnent "automatiquement" sans avoir besoin de revenir en
               // arrière pour vérifier.
+              Text {
+                visible: root.subtotals !== ""
+                text: "Sous-totaux : " + root.subtotals
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.bodySmall
+                wrapMode: Text.WordWrap
+                width: parent.width
+              }
+
               Text {
                 text: root.liveNote ? ("Calcul automatique actuel : " + root.liveNote + " / 20") : (root.hybrid ? "À compléter : la note sera calculée quand tous les critères (👤 enseignant compris) seront cochés." : "Calcul automatique actuel : — / 20")
                 color: Qt.darker(root.foreground, 1.5)

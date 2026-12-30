@@ -2950,6 +2950,7 @@ Item {
         checks: entry.competencyChecks,
         appreciation: (bullets && !entry.pdfShowAppreciation) ? "" : entry.appreciation,
         note: root._competencyNoteOf(ev, grid, entry) || "",
+        subtotals: CompetencyGrids.formatSectionSubtotals(grid, entry.competencyChecks, ev.criteriaWeights),
         justifications: entry.competencyJustifications,
         includeJustifications: false,
         inlineNote: true,
@@ -3371,6 +3372,7 @@ Item {
     var studentEntry = CorrectionsStore.studentEntry(ev, ctx.studentId)
     var prompt = CompetencyPromptBuilder.buildFillGridPrompt({
       guided: !!grid.bullets, hybrid: !!grid.hybrid, extractPlan: !!(grid.hybrid || grid.hasPlan), tiersTemps: !!studentEntry.tiersTempsAmenage,
+      planKind: grid.planKind || "", exercises: grid.exercises || [],
       copyPath: ctx.anonymizedCopyPath,
       writingMode: writingMode,
       sujetPath: ev.sujetPath, corrigePath: ev.corrigePath,
@@ -3533,6 +3535,22 @@ Item {
     if (!grid) return { severe: "", bienveillante: "" }
     var entry = CorrectionsStore.studentEntry(ev, studentId)
     return root._gridNote(grid, entry.competencyChecks, ev.criteriaWeights)
+  }
+
+  // Per-exercise points ("Contraction et essai", Gabriel, 2026-12-30),
+  // always from the live checks: "" for grids without subtotals.
+  function competencySubtotals(studentId) {
+    var ev = root.activeEvaluation()
+    if (!ev || !ev.gridId || !studentId) return ""
+    var grid = CompetencyGrids.findGrid(ev.gridId)
+    if (!grid || !grid.subtotals) return ""
+    var entry = CorrectionsStore.studentEntry(ev, studentId)
+    return CompetencyGrids.formatSectionSubtotals(grid, entry.competencyChecks, ev.criteriaWeights)
+  }
+
+  function competencySubtotalsPrefix(studentId) {
+    var s = root.competencySubtotals(studentId)
+    return s ? s + " · " : ""
   }
 
   // What's actually shown/exported for a student: Gabriel's hand-typed
@@ -4034,6 +4052,7 @@ Item {
       checks: entry.competencyChecks,
       appreciation: (root.evaluationUsesBullets(ev) && !entry.pdfShowAppreciation) ? "" : entry.appreciation,
       note: effectiveNote.severe || "",
+      subtotals: CompetencyGrids.formatSectionSubtotals(grid, entry.competencyChecks, ev.criteriaWeights),
       justifications: entry.competencyJustifications,
       includeJustifications: root.competencyExportIncludeJustifications,
       // Gabriel, 2026-09-27: note en gras à la fin du paragraphe
@@ -7800,7 +7819,7 @@ Item {
                         readonly property var effectiveNote: root.competencyEffectiveNote(correctionRow.modelData.id)
                         Text {
                           visible: !correctionRow.entry.excluded && correctionRow.entry.status === "done" && correctionRow.usesGrid
-                          text: correctionRow.effectiveNote.severe ? ("Note : " + correctionRow.effectiveNote.severe + " / 20") : (root.competencyIsHybrid() ? "À compléter (critères enseignant)" : "Note : — / 20")
+                          text: root.competencySubtotalsPrefix(correctionRow.modelData.id) + (correctionRow.effectiveNote.severe ? ("Note : " + correctionRow.effectiveNote.severe + " / 20") : (root.competencyIsHybrid() ? "À compléter (critères enseignant)" : "Note : — / 20"))
                           color: root.foreground
                           font.family: root.fontFamily
                           font.pixelSize: Style.font.bodySmall
@@ -9130,6 +9149,7 @@ Item {
         pdfShowPlan: root.competencyGridPopoverEntry().pdfShowPlan
         note: root.competencyEffectiveNote(root.competencyGridPopoverStudentId).severe
         liveNote: root.competencyLiveNote(root.competencyGridPopoverStudentId).severe
+        subtotals: root.competencySubtotals(root.competencyGridPopoverStudentId)
         hasNoteOverride: root.competencyGridPopoverEntry().noteSevere !== "" || root.competencyGridPopoverEntry().noteBienveillante !== ""
         copyPath: root.competencyGridPopoverEntry().copyPath
         regenerating: root.correctionRunningStudentId !== "" && root.correctionRunningStudentId === root.competencyGridPopoverStudentId

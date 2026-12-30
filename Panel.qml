@@ -3763,7 +3763,7 @@ Item {
     var prompt = CommentGuidePromptBuilder.buildSummaryPrompt({
       gridName: grid.name, rows: grid.rows,
       checks: entry.competencyChecks, justifications: entry.competencyJustifications,
-      maxChars: maxChars || 0
+      weights: ev.criteriaWeights, maxChars: maxChars || 0
     })
     competencySummaryProc.command = ClaudeRunner.buildCommand(prompt, root.correctionRunAgentOpts())
     competencySummaryProc.running = false
@@ -3777,7 +3777,7 @@ Item {
     onExited: function(exitCode) {
       var ctx = root._correctionRunContext
       if (!ctx) return
-      var text = (competencySummaryOut.text || "").trim()
+      var text = CommentGuidePromptBuilder.parseSummaryOutput(competencySummaryOut.text)
       if (exitCode !== 0 || text === "") {
         root.finalizeCorrectionError((competencySummaryErr.text || "Échec de la génération de l'appréciation.").slice(0, 500))
         return

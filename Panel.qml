@@ -1701,7 +1701,7 @@ Item {
   readonly property string archiveTmpPath: root.stateDir + "/.archive-pending.json"
   property string archiveFeedback: ""
   property bool _archiveInFlight: false
-  property string _archiveThen: ""        // "manual" | "replace" | "restore"
+  property string _archiveThen: ""        // "manual" | "replace" | "restore" | "recorrect"
   property string _archiveClassId: ""
   property string _archiveDestPath: ""
   property var _pendingRestoreEvaluation: null
@@ -1766,6 +1766,7 @@ Item {
     root.archiveFeedback = "✔ Archivé : " + name
     if (then === "replace") root._completeReplaceEvaluation(classId)
     else if (then === "restore") root._applyPendingRestore()
+    else if (then === "recorrect") root._enqueueRecorrectAll(classId)
     if (root.archivesPopoverOpen) root.refreshArchiveList()
   }
 
@@ -1775,7 +1776,7 @@ Item {
     root._archiveInFlight = false
     root._archiveThen = ""
     root._pendingRestoreEvaluation = null
-    root.archiveFeedback = message + (then === "replace" ? " L'évaluation n'a PAS été remplacée." : (then === "restore" ? " Rien n'a été restauré." : ""))
+    root.archiveFeedback = message + (then === "replace" ? " L'évaluation n'a PAS été remplacée." : (then === "restore" ? " Rien n'a été restauré." : (then === "recorrect" ? " Aucune copie n'a été relancée." : "")))
   }
 
   function openArchivesPopover() {
@@ -1890,6 +1891,46 @@ Item {
       if (root.correctionQueue[i].studentId === studentId) return
     }
     root.correctionQueue = root.correctionQueue.concat([{ classId: classId, studentId: studentId }])
+    root.processCorrectionQueue()
+  }
+
+  // « 🔁 Tout recorriger » (Gabriel, 2027-01-01) : après une révision de la
+  // grille, relance la correction complète de chaque copie déjà déposée
+  // (même chemin que le bouton « Recorriger » de chaque copie). L'évaluation
+  // est d'abord archivée ; si l'archivage échoue, rien n'est relancé.
+  property bool recorrectAllConfirmOpen: false
+
+  function recorrectAllStudentIds() {
+    var cls = root.activeClass()
+    var ev = root.activeEvaluation()
+    if (!cls || !ev) return []
+    var out = []
+    for (var i = 0; i < cls.students.length; i++) {
+      var sid = cls.students[i].id
+      var entry = CorrectionsStore.studentEntry(ev, sid)
+      if (!entry.copyPath || entry.excluded) continue
+      if (root.correctionRunningStudentId === sid || root.isCorrectionQueued(sid)) continue
+      out.push(sid)
+    }
+    return out
+  }
+
+  function requestRecorrectAll() {
+    if (root.recorrectAllStudentIds().length === 0) return
+    root.recorrectAllConfirmOpen = true
+  }
+
+  function confirmRecorrectAll() {
+    root.recorrectAllConfirmOpen = false
+    root.startArchive("recorrect")
+  }
+
+  function _enqueueRecorrectAll(classId) {
+    if (classId !== root.currentCorrectionsClassId()) return
+    var ids = root.recorrectAllStudentIds()
+    var add = ids.map(function(sid) { return { classId: classId, studentId: sid } })
+    root.correctionQueue = root.correctionQueue.concat(add)
+    root.archiveFeedback = root.archiveFeedback + " — " + ids.length + (ids.length > 1 ? " copies remises" : " copie remise") + " en correction."
     root.processCorrectionQueue()
   }
 
@@ -7598,6 +7639,16 @@ Item {
                     spacing: Style.spacing.controlGap
 
                     Button {
+                      readonly property int eligible: root.recorrectAllStudentIds().length
+                      text: "🔁 Tout recorriger" + (eligible > 0 ? " (" + eligible + (eligible > 1 ? " copies)" : " copie)") : "")
+                      bordered: true
+                      enabled: eligible > 0 && !root._archiveInFlight
+                      foreground: root.foreground
+                      accent: root.accent
+                      tooltipText: "Archive l'évaluation, puis relance la correction complète de chaque copie déposée, avec la grille telle qu'elle est maintenant. Grilles, commentaires, appréciations, exercices et notes sont remplacés."
+                      onClicked: root.requestRecorrectAll()
+                    }
+                    Button {
                       readonly property int remaining: root.redactionRemainingCopies()
                       readonly property int missing: root.redactionMissingStudentIds().length
                       text: remaining > 0
@@ -9348,6 +9399,19 @@ Item {
         foreground: root.foreground
         onCanceled: root.cancelNewEvaluation()
         onConfirmed: root.confirmNewEvaluation()
+      }
+
+      ConfirmDialog {
+        anchors.fill: parent
+        opened: root.recorrectAllConfirmOpen
+        message: "Tout recorriger ? L'évaluation sera d'abord archivée dans Dropbox (Correction automatique/archives), puis " + root.recorrectAllStudentIds().length + " copie(s) seront corrigées à nouveau avec la grille actuelle. Grilles, commentaires, appréciations, exercices et notes de ces copies seront remplacés, y compris tes retouches. Pense à ressaisir le barème si la grille a changé. Si l'archivage échoue, rien n'est relancé."
+        cancelText: "Annuler"
+        confirmText: "Tout recorriger"
+        selectedIndex: 0
+        background: root.background
+        foreground: root.foreground
+        onCanceled: root.recorrectAllConfirmOpen = false
+        onConfirmed: root.confirmRecorrectAll()
       }
 
       ConfirmDialog {

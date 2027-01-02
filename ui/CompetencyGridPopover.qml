@@ -518,7 +518,7 @@ Item {
                 spacing: Style.spacing.sm
 
                 Text {
-                  text: "Plan de la copie"
+                  text: (root.grid && root.grid.planTitle) || "Plan de la copie"
                   color: root.foreground
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.bodySmall

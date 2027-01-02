@@ -77,7 +77,7 @@ Item {
   readonly property bool hasPlan: !!(root.grid && (root.grid.hybrid || root.grid.hasPlan))
   property bool showPlan: true
   // Taille de l'appréciation générée (caractères max ; 0 = libre).
-  property string summarySize: "300"
+  property string summarySize: "300-500"
   readonly property bool planVisible: root.hasPlan && root.showPlan && root.plan !== ""
   property color foreground: Color.foreground
   property color background: Color.background
@@ -122,7 +122,7 @@ Item {
   signal bulletBanked(string id)
   signal bulletEdited(string id, string text)
   signal bankInsertRequested()
-  signal summaryRegenerateRequested(int maxChars)
+  signal summaryRegenerateRequested(string size)
   // La grille a changé depuis que ce texte a été rédigé (signal rouge).
   property bool appreciationStale: false
   property bool bulletsStale: false
@@ -550,7 +550,7 @@ Item {
                 spacing: Style.spacing.controlGap
                 Text {
                   anchors.verticalCenter: parent.verticalCenter
-                  text: "🔴 La grille a changé depuis cette appréciation : à refaire."
+                  text: "🔴 La grille ou le barème a changé depuis cette appréciation : à refaire."
                   color: Color.urgent
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.bodySmall
@@ -607,13 +607,13 @@ Item {
                   foreground: root.foreground
                   accent: root.accent
                   tooltipText: "Résume les commentaires par critère tels qu'ils sont maintenant (paliers corrigés inclus), sans relire la copie. Remplace l'appréciation actuelle."
-                  onClicked: root.summaryRegenerateRequested(parseInt(root.summarySize, 10))
+                  onClicked: root.summaryRegenerateRequested(root.summarySize)
                 }
                 Dropdown {
                   options: [
-                    { value: "150", label: "Bref (150 car.)" },
-                    { value: "300", label: "Moyen (300 car.)" },
-                    { value: "500", label: "Long (500 car.)" },
+                    { value: "150-300", label: "Court (150-300 car.)" },
+                    { value: "300-500", label: "Moyen (300-500 car.)" },
+                    { value: "500-1000", label: "Long (500-1000 car.)" },
                     { value: "0", label: "Libre" }
                   ]
                   value: root.summarySize

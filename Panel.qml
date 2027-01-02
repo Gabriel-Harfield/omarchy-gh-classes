@@ -2194,8 +2194,8 @@ Item {
   // Sans relire la copie : uniquement à partir de la grille remplie.
   // RÈGLE : une copie « Vérifiée » est prête pour l'impression, la file n'y
   // touche jamais (contrôlé à la mise en file ET au moment de lancer).
-  property var redactionQueue: [] // [{classId, evId, studentId, kind: "summary"|"bullets", maxChars, replace}, ...]
-  property string redactionSize: "300" // caractères max de l'appréciation, "0" = libre
+  property var redactionQueue: [] // [{classId, evId, studentId, kind: "summary"|"bullets", size, replace}, ...]
+  property string redactionSize: "300-500" // créneau de l'appréciation en caractères, "0" = libre
   property string redactionConfirmStudentId: "" // 2e clic attendu avant de remplacer
 
   Timer {
@@ -2221,7 +2221,8 @@ Item {
 
   function redactionStaleKinds(entry) {
     var out = []
-    if (CorrectionsStore.isAppreciationStale(entry)) out.push("summary")
+    var ev = root.activeEvaluation()
+    if (CorrectionsStore.isAppreciationStale(entry, ev ? ev.criteriaWeights : {})) out.push("summary")
     if (CorrectionsStore.areBulletsStale(entry)) out.push("bullets")
     return out
   }
@@ -2232,6 +2233,7 @@ Item {
     if (!ev || !studentId) return
     var patch = {}
     patch[kind === "summary" ? "appreciationBase" : "bulletsBase"] = CorrectionsStore.gridFingerprint(CorrectionsStore.studentEntry(ev, studentId))
+    if (kind === "summary") patch.appreciationWeightsBase = CorrectionsStore.weightsFingerprint(ev.criteriaWeights)
     root.setCorrectionStudentPatch(root.currentCorrectionsClassId(), studentId, patch)
   }
 
@@ -2274,7 +2276,7 @@ Item {
       var kinds = replace ? missing.concat(root.redactionStaleKinds(e)) : missing
       if (kinds.length === 0 && replace) kinds = ["summary", "bullets"]
       kinds.forEach(function(kind) {
-        added.push({ classId: classId, evId: ev.id, studentId: sid, kind: kind, maxChars: parseInt(root.redactionSize, 10) || 0, replace: missing.indexOf(kind) === -1 })
+        added.push({ classId: classId, evId: ev.id, studentId: sid, kind: kind, size: root.redactionSize, replace: missing.indexOf(kind) === -1 })
       })
     })
     if (added.length === 0) return
@@ -2322,7 +2324,7 @@ Item {
       var entry = CorrectionsStore.studentEntry(ev, item.studentId)
       if (!root.redactionAllowed(ev, entry)) continue
       if (!item.replace && root.redactionMissingKinds(entry).indexOf(item.kind) === -1) continue
-      if (item.kind === "summary") root.startCommentSummaryRun(item.classId, item.studentId, item.maxChars, item)
+      if (item.kind === "summary") root.startCommentSummaryRun(item.classId, item.studentId, item.size, item)
       else root.startCommentBulletsRun(item.classId, item.studentId, 0, item)
     }
   }
@@ -3907,11 +3909,11 @@ Item {
   // only, never during a correction run. Summarises the per-critère
   // comments AS THEY NOW STAND (palier + justification, after Gabriel has
   // settled the ⚠ doubts) — no copy re-read, grid/note/exercices untouched.
-  function requestRegenerateCommentSummary(studentId, maxChars) {
-    root.startCommentSummaryRun(root.currentCorrectionsClassId(), studentId, maxChars, null)
+  function requestRegenerateCommentSummary(studentId, size) {
+    root.startCommentSummaryRun(root.currentCorrectionsClassId(), studentId, size, null)
   }
 
-  function startCommentSummaryRun(classId, studentId, maxChars, item) {
+  function startCommentSummaryRun(classId, studentId, size, item) {
     if (root.correctionRunningStudentId !== "") return
     var ev = CorrectionsStore.getEvaluation(root.corrections, classId)
     if (!classId || !ev || !ev.gridId || !studentId) return
@@ -3921,12 +3923,12 @@ Item {
     var entry = CorrectionsStore.studentEntry(ev, studentId)
     root.correctionRunningStudentId = studentId
     root.setCorrectionStudentPatch(classId, studentId, { status: "running", error: "" })
-    root._correctionRunContext = { classId: classId, studentId: studentId, redactionItem: item || null, gridBase: CorrectionsStore.gridFingerprint(entry) }
+    root._correctionRunContext = { classId: classId, studentId: studentId, redactionItem: item || null, gridBase: CorrectionsStore.gridFingerprint(entry), weightsBase: CorrectionsStore.weightsFingerprint(ev.criteriaWeights) }
     root._competencyGrid = grid
     var prompt = CommentGuidePromptBuilder.buildSummaryPrompt({
       gridName: grid.name, rows: grid.rows,
       checks: entry.competencyChecks, justifications: entry.competencyJustifications,
-      weights: ev.criteriaWeights, maxChars: maxChars || 0
+      weights: ev.criteriaWeights, size: size
     })
     competencySummaryProc.command = ClaudeRunner.buildCommand(prompt, root.correctionRunAgentOpts())
     competencySummaryProc.running = false
@@ -3945,7 +3947,7 @@ Item {
         root.finalizeCorrectionError(root.redactionErrorText(competencySummaryErr.text, competencySummaryOut.text, "Échec de la génération de l'appréciation."))
         return
       }
-      root.setCorrectionStudentPatch(ctx.classId, ctx.studentId, { status: "done", appreciation: text, appreciationBase: ctx.gridBase, error: "" })
+      root.setCorrectionStudentPatch(ctx.classId, ctx.studentId, { status: "done", appreciation: text, appreciationBase: ctx.gridBase, appreciationWeightsBase: ctx.weightsBase, error: "" })
       root._correctionRunContext = null
       root._competencyGrid = null
       root.correctionRunningStudentId = ""
@@ -7665,9 +7667,9 @@ Item {
                     }
                     Dropdown {
                       options: [
-                        { value: "150", label: "Bref (150 car.)" },
-                        { value: "300", label: "Moyen (300 car.)" },
-                        { value: "500", label: "Long (500 car.)" },
+                        { value: "150-300", label: "Court (150-300 car.)" },
+                        { value: "300-500", label: "Moyen (300-500 car.)" },
+                        { value: "500-1000", label: "Long (500-1000 car.)" },
                         { value: "0", label: "Libre" }
                       ]
                       value: root.redactionSize
@@ -7788,7 +7790,7 @@ Item {
                         Text {
                           visible: !correctionRow.entry.excluded && correctionRow.staleKinds.length > 0
                           width: parent.width
-                          text: "🔴 La grille a changé depuis la rédaction : " + (correctionRow.staleKinds.length === 2 ? "appréciation et exercices à refaire."
+                          text: "🔴 La grille" + (correctionRow.staleKinds.indexOf("summary") !== -1 ? " ou le barème" : "") + " a changé depuis la rédaction : " + (correctionRow.staleKinds.length === 2 ? "appréciation et exercices à refaire."
                             : correctionRow.staleKinds[0] === "summary" ? "appréciation à refaire." : "exercices à refaire.")
                           color: Color.urgent
                           font.family: root.fontFamily
@@ -9221,10 +9223,10 @@ Item {
         onBulletEdited: function(id, text) { root.editCommentBullet(root.competencyGridPopoverStudentId, id, text) }
         onBankInsertRequested: root.openCorrectionCommentBank()
         onPdfFlagChanged: function(field, value) { root.setCommentPdfFlag(root.competencyGridPopoverStudentId, field, value) }
-        appreciationStale: CorrectionsStore.isAppreciationStale(root.competencyGridPopoverEntry())
+        appreciationStale: root.redactionStaleKinds(root.competencyGridPopoverEntry()).indexOf("summary") !== -1
         bulletsStale: CorrectionsStore.areBulletsStale(root.competencyGridPopoverEntry())
         onStaleTextKept: function(kind) { root.keepStaleText(root.competencyGridPopoverStudentId, kind) }
-        onSummaryRegenerateRequested: function(maxChars) { root.requestRegenerateCommentSummary(root.competencyGridPopoverStudentId, maxChars) }
+        onSummaryRegenerateRequested: function(size) { root.requestRegenerateCommentSummary(root.competencyGridPopoverStudentId, size) }
         onBulletsRegenerateRequested: function(cap) { root.requestRegenerateCommentBullets(root.competencyGridPopoverStudentId, cap) }
         onResetNoteOverrideRequested: root.resetCompetencyNoteOverride(root.competencyGridPopoverStudentId)
         onCopyOpenRequested: root.openCompetencyGridCopy()
